@@ -1,0 +1,126 @@
+paths:
+    input: ./data/input
+    output: ./data/output
+    intermediate: ./data/intermediate
+    dataset_name: dataset_name # This will be used as ./data/input/json/{dataset_name}/{dataset_name}.json
+
+parameters:
+    embeddings_model:
+        model_path: "./models/all-mpnet-base-v2"
+        batch_size: 32
+        max_length: 512
+        use_amp: true
+        normalize_embeddings: true
+        pin_memory: true
+        
+    model: gpt-4o  # e.g. gpt-4o, gpt-4o-mini, claude-sonnet-4-5
+    temperature: 0.001
+
+    # Entity processing parameters
+    entity_processing:
+        # Entity Extraction parameters
+        extraction:
+            max_retries: 50
+            rate_limit_per_second: 5        # API requests per second
+            processing_timeout: 90.0        # Timeout for individual API calls
+            max_concurrent: 10               # Sequential processing for extraction
+        # Entity Validation parameters  
+        validation:
+            similarity_threshold: 0.85      # Threshold for finding similar entities
+            max_concurrent: 10               # Concurrent validation requests
+            max_retries: 50
+            rate_limit_per_second: 5        # API requests per second
+            processing_timeout: 90.0        # Timeout for individual API calls
+
+    # Clustering parameters
+    clustering:
+        # Dimensionality Reduction (UMAP) - More aggressive
+        umap:
+            n_neighbors: 50        
+            n_components: 15       
+            min_dist: 0.0          
+            metric: "cosine"
+            random_state: 42
+        
+        # Clustering Method
+        clustering_method: "kmeans" # "hdbscan"  # or "kmeans", "gmm", "spectral"
+            
+        # HDBSCAN parameters - More aggressive clustering
+        hdbscan:
+            min_cluster_size: 100 #0   
+            min_samples: 30 #30        
+            metric: "euclidean"
+            cluster_selection_epsilon: 0.1  # Increased from 0.0 (merges closer clusters)
+        
+        # Alternative: K-Means with fixed number (only if you prefer)
+        kmeans:
+            fixed_n_clusters: false
+            n_clusters: 20         # Ignored when fixed_n_clusters=false
+            min_n_clusters: 2
+            max_n_clusters: 100
+            selection_method: "elbow"  # "silhouette", "calinski_harabasz", or "elbow"
+            max_tests: 50                   # Maximum number of K values to test
+            random_state: 42
+            init: "k-means++"
+            max_iter: 300
+                
+        gmm:
+            min_components: 10
+            max_components: 60
+            covariance_type: "full"  # "full", "tied", "diag", "spherical"
+            random_state: 42
+        
+        spectral:
+            min_clusters: 10
+            max_clusters: 60
+            affinity: "nearest_neighbors"  # "rbf", "nearest_neighbors"
+            selection_method: "silhouette"  # "eigengap" or "silhouette" avoid using eigengap for large datasets
+            random_state: 42
+        
+        # Processing
+        use_standardization: false
+        save_visualizations: true
+        max_entities_for_viz: 7500
+
+    # Synthetic generation parameters
+    synthetic_generation:
+        threshold: 0.75
+        expansion_step: 0.01 
+        max_group_size: 10
+        max_expansions_for_singles: 10
+        min_entities_to_stop_expansion: 1
+        proximity: 0.9
+        variety: 0.1
+        diversity: 0.1
+
+
+        # Common efficiency parameters for all phases
+        max_concurrent: 20                  # Maximum concurrent API requests
+        rate_limit_per_second: 10           # API requests per second limit
+        processing_timeout: 90.0           # Timeout for individual API calls
+        max_retries: 3                     # Maximum retries per group
+        retry_delay: 1.0                   # Base delay for exponential backoff
+        checkpoint_interval: 50            # Save checkpoint every N groups
+        
+        # Proximity-specific parameters
+        proximity_generation:
+            max_groups_to_process: null     # Limit groups for testing (null = all)
+            prioritize_multi_entity: true  # Process multi-entity groups first
+        
+        # Variety-specific parameters  
+        variety_generation:
+            max_parallel_tasks: 40          # Max parallel tasks for variety
+    # Prompt generation parameters
+    prompt_generation:
+        max_patterns: 5   # Per cluster, number of max patterns of context that needs to be collected
+        max_concurrent_clusters: 20
+        max_concurrent_groups: 50
+        max_concurrent_consolidations: 10
+        max_concurrent_prompt_optimizations: 10
+        rate_limit_per_second: 10
+        processing_timeout: 120.0
+        prompt_optimization_timeout: 150.0
+        batch_size: 30
+        max_retries: 3
+        retry_delay: 1.0
+        burst_size: 20

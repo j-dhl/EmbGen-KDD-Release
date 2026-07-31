@@ -1,0 +1,23 @@
+paths:
+    output: ./data/eval_output
+    dataset_name: synthetic # matches data_config.yaml dataset_name
+
+parameters:
+    embeddings_model:
+        model_path: "./models/all-mpnet-base-v2"
+        nltk_data: "./models/nltk_data"
+        batch_size: 32
+        max_length: 512
+        use_amp: true
+        normalize_embeddings: true
+        pin_memory: true
+
+    model: gpt-4o
+    temperature: 0
+    reps: 10
+    batch_size: 10
+    max_concurrent_files: 5
+    rate_limit_per_second: 5
+    max_retries: 100
+    timeout: 90.0
+    max_tokens: 9000
