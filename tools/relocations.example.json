@@ -1,0 +1,28 @@
+{
+  "_comment": "Example relocation map for j-dhl/virtual-environments vs daynis-olman/virtual-environments. One map applies to one upstream/mirror pair. 'mirror' lists the parts of a relocated file in reassembly order; supported encodings are base64, base64+gzip and raw. 'mirror_only' lists paths that exist only in the mirror.",
+  "relocations": [
+    {
+      "upstream": "docs/resources/askOnError.png",
+      "mirror": [".mirror-binary/docs/resources/askOnError.png.b64"],
+      "encoding": "base64"
+    },
+    {
+      "upstream": "docs/resources/packerResourceGroup.png",
+      "mirror": [".mirror-binary/docs/resources/packerResourceGroup.png.b64"],
+      "encoding": "base64"
+    },
+    {
+      "upstream": "docs/resources/resourceGroupName.png",
+      "mirror": [".mirror-binary/docs/resources/resourceGroupName.png.b64"],
+      "encoding": "base64"
+    },
+    {
+      "upstream": "docs/resources/vmCredentials.png",
+      "mirror": [".mirror-binary/docs/resources/vmCredentials.png.b64"],
+      "encoding": "base64"
+    }
+  ],
+  "mirror_only": [
+    ".mirror-binary/README.md"
+  ]
+}
