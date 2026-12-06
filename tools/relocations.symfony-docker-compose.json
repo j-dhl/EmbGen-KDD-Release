@@ -1,0 +1,5 @@
+{
+  "_comment": "Relocation map for j-dhl/symfony-docker-compose vs daynis-olman/symfony-docker-compose@main. This mirror has no .mirror-binary directory at all: every file was mirrored in place, so the map is intentionally empty. It exists so the checker can be run against this repo with the same invocation shape as the others, and so an unexpected .mirror-binary appearing there shows up as EXTRA drift.",
+  "relocations": [],
+  "mirror_only": []
+}

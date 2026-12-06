@@ -1,0 +1,17 @@
+{
+  "_comment": "Relocation map for j-dhl/security-checker vs daynis-olman/security-checker@master. Derived from the actual .mirror-binary tree: composer.lock is stored as three single-part base64 payloads (358336 + 358336 + 148448 bytes of base64 = 648839 decoded bytes). The root README.md is not relocated; it was deleted because upstream has none.",
+  "relocations": [
+    {
+      "upstream": "composer.lock",
+      "mirror": [
+        ".mirror-binary/composer.lock.b64.part01",
+        ".mirror-binary/composer.lock.b64.part02",
+        ".mirror-binary/composer.lock.b64.part03"
+      ],
+      "encoding": "base64"
+    }
+  ],
+  "mirror_only": [
+    ".mirror-binary/README.md"
+  ]
+}

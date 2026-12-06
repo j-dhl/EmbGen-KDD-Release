@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""Offline checks for the truncated-tree fallback in mirror_parity.
+"""Offline checks for mirror_parity: truncated-tree fallback and HTTP retries.
 
-No network and no token: the GitHub client is stubbed so that
+No network and no token. The client is stubbed so that
 ``tree(..., recursive=True)`` reports ``truncated: true`` together with a
 partial payload. That forces ``list_entries`` to discard the response and
 walk every directory with ``recursive=False``. The tests assert the walk
 returns the complete entry set with the correct modes, and that it agrees
-with the non-truncated recursive path.
+with the non-truncated recursive path. A second group stubs ``urlopen`` to
+prove 429/5xx/network failures are retried while 404 is not.
 
 Run with:
     python3 tools/test_mirror_parity.py
@@ -15,9 +16,14 @@ Run with:
 
 from __future__ import annotations
 
+import email.message
+import io
+import json
 import os
 import sys
 import unittest
+import urllib.error
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -170,6 +176,101 @@ class TruncatedTreeFallbackTest(unittest.TestCase):
         self.assertEqual(walked, recursive)
         self.assertEqual(len(walked), len(flatten(TABLES)))
         self.assertEqual(len(walked), 14)
+
+
+def _response(payload: dict):
+    class _Resp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read(self):
+            return json.dumps(payload).encode()
+
+    return _Resp()
+
+
+def _http_error(url: str, code: int, body: bytes = b"", headers=None):
+    return urllib.error.HTTPError(url, code, f"status {code}",
+                                  headers or email.message.Message(),
+                                  io.BytesIO(body))
+
+
+class HttpRetryTest(unittest.TestCase):
+    def _run(self, failures, *, max_attempts=4, headers=None, body=b""):
+        """Call _request with the first len(failures) statuses failing."""
+        state = {"calls": 0}
+        slept: list[float] = []
+
+        def fake_urlopen(req, timeout=60):
+            state["calls"] += 1
+            if state["calls"] <= len(failures):
+                raise _http_error(req.full_url, failures[state["calls"] - 1],
+                                  body, headers)
+            return _response({"ok": True})
+
+        gh = mp.GitHub(None, max_attempts=max_attempts, base_delay=0.01, max_delay=1.0)
+        with mock.patch.object(mp.urllib.request, "urlopen", fake_urlopen), \
+                mock.patch.object(mp.time, "sleep", slept.append):
+            return gh._request("/x"), state["calls"], slept
+
+    def test_retries_429_then_succeeds(self):
+        result, calls, slept = self._run([429, 429], body=b"rate limit")
+        self.assertEqual(result, {"ok": True})
+        self.assertEqual(calls, 3, "two throttled attempts then the real one")
+        self.assertEqual(len(slept), 2)
+        self.assertTrue(all(delay > 0 for delay in slept))
+
+    def test_retries_5xx(self):
+        for status in (500, 502, 503, 504):
+            with self.subTest(status=status):
+                result, calls, _ = self._run([status])
+                self.assertEqual(result, {"ok": True})
+                self.assertEqual(calls, 2)
+
+    def test_retry_after_header_is_honoured(self):
+        headers = email.message.Message()
+        headers["Retry-After"] = "2"
+        result, calls, slept = self._run([503], headers=headers)
+        self.assertEqual(result, {"ok": True})
+        self.assertEqual(calls, 2)
+        self.assertEqual(slept, [1.0], "Retry-After is capped by max_delay")
+
+    def test_rate_limited_403_is_retried(self):
+        result, calls, _ = self._run([403], body=b"API rate limit exceeded")
+        self.assertEqual(result, {"ok": True})
+        self.assertEqual(calls, 2)
+
+    def test_404_is_not_retried(self):
+        slept: list[float] = []
+
+        def fake_urlopen(req, timeout=60):
+            raise _http_error(req.full_url, 404, b'{"message":"Not Found"}')
+
+        gh = mp.GitHub(None, base_delay=0.01)
+        with mock.patch.object(mp.urllib.request, "urlopen", fake_urlopen), \
+                mock.patch.object(mp.time, "sleep", slept.append):
+            with self.assertRaises(mp.ParityError) as ctx:
+                gh._request("/x")
+        self.assertIn("404", str(ctx.exception))
+        self.assertEqual(slept, [], "a missing repo/ref must fail immediately")
+
+    def test_gives_up_after_max_attempts(self):
+        gh = mp.GitHub(None, max_attempts=3, base_delay=0.01, max_delay=0.01)
+        calls = {"n": 0}
+
+        def fake_urlopen(req, timeout=60):
+            calls["n"] += 1
+            raise _http_error(req.full_url, 503, b"unavailable")
+
+        with mock.patch.object(mp.urllib.request, "urlopen", fake_urlopen), \
+                mock.patch.object(mp.time, "sleep", lambda _d: None):
+            with self.assertRaises(mp.ParityError) as ctx:
+                gh._request("/x")
+        self.assertEqual(calls["n"], 3)
+        self.assertIn("503", str(ctx.exception))
 
 
 if __name__ == "__main__":

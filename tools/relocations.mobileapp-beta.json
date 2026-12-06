@@ -1,0 +1,50 @@
+{
+  "_comment": "Relocation map for j-dhl/mobileapp-beta vs daynis-olman/mobileapp-beta@main. Derived from the actual .mirror-binary tree: two four-part base64 PNGs under .mirror-binary/docs/ and a sixteen-part base64+gzip package-lock.json at the .mirror-binary root. Neither docs/architecture.png, docs/banner.png nor package-lock.json exists at its original path in the mirror.",
+  "relocations": [
+    {
+      "upstream": "docs/architecture.png",
+      "mirror": [
+        ".mirror-binary/docs/architecture.png.b64.part01",
+        ".mirror-binary/docs/architecture.png.b64.part02",
+        ".mirror-binary/docs/architecture.png.b64.part03",
+        ".mirror-binary/docs/architecture.png.b64.part04"
+      ],
+      "encoding": "base64"
+    },
+    {
+      "upstream": "docs/banner.png",
+      "mirror": [
+        ".mirror-binary/docs/banner.png.b64.part01",
+        ".mirror-binary/docs/banner.png.b64.part02",
+        ".mirror-binary/docs/banner.png.b64.part03",
+        ".mirror-binary/docs/banner.png.b64.part04"
+      ],
+      "encoding": "base64"
+    },
+    {
+      "upstream": "package-lock.json",
+      "mirror": [
+        ".mirror-binary/package-lock.json.b64.gz.part00",
+        ".mirror-binary/package-lock.json.b64.gz.part01",
+        ".mirror-binary/package-lock.json.b64.gz.part02",
+        ".mirror-binary/package-lock.json.b64.gz.part03",
+        ".mirror-binary/package-lock.json.b64.gz.part04",
+        ".mirror-binary/package-lock.json.b64.gz.part05",
+        ".mirror-binary/package-lock.json.b64.gz.part06",
+        ".mirror-binary/package-lock.json.b64.gz.part07",
+        ".mirror-binary/package-lock.json.b64.gz.part08",
+        ".mirror-binary/package-lock.json.b64.gz.part09",
+        ".mirror-binary/package-lock.json.b64.gz.part10",
+        ".mirror-binary/package-lock.json.b64.gz.part11",
+        ".mirror-binary/package-lock.json.b64.gz.part12",
+        ".mirror-binary/package-lock.json.b64.gz.part13",
+        ".mirror-binary/package-lock.json.b64.gz.part14",
+        ".mirror-binary/package-lock.json.b64.gz.part15"
+      ],
+      "encoding": "base64+gzip"
+    }
+  ],
+  "mirror_only": [
+    ".mirror-binary/README.md"
+  ]
+}

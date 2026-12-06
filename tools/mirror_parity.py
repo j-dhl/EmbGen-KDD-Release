@@ -65,12 +65,15 @@ import hashlib
 import json
 import os
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 
 DEFAULT_API = "https://api.github.com"
 LEAF_MODES = {"100644", "100755", "120000", "160000"}
+# Statuses worth retrying: transient server errors and throttling.
+RETRYABLE_STATUS = {429, 500, 502, 503, 504}
 
 
 class ParityError(Exception):
@@ -83,32 +86,68 @@ class ParityError(Exception):
 
 
 class GitHub:
-    def __init__(self, token: str | None, api_url: str = DEFAULT_API):
+    def __init__(self, token: str | None, api_url: str = DEFAULT_API,
+                 max_attempts: int = 4, base_delay: float = 0.5,
+                 max_delay: float = 8.0):
         self.token = token
         self.api_url = api_url.rstrip("/")
+        self.max_attempts = max(1, max_attempts)
+        self.base_delay = base_delay
+        self.max_delay = max_delay
+
+    def _retry_delay(self, exc: Exception | None, attempt: int) -> float:
+        """Honour Retry-After / X-RateLimit-Reset, else exponential backoff."""
+        headers = getattr(exc, "headers", None) if exc is not None else None
+        if headers is not None:
+            retry_after = headers.get("Retry-After")
+            if retry_after:
+                try:
+                    return min(float(retry_after), self.max_delay)
+                except (TypeError, ValueError):
+                    pass
+            reset = headers.get("X-RateLimit-Reset")
+            if reset:
+                try:
+                    wait = float(reset) - time.time()
+                    if wait > 0:
+                        return min(wait, self.max_delay)
+                except (TypeError, ValueError):
+                    pass
+        return min(self.base_delay * (2 ** (attempt - 1)), self.max_delay)
 
     def _request(self, path: str) -> dict:
         url = f"{self.api_url}{path}"
-        req = urllib.request.Request(url)
-        req.add_header("Accept", "application/vnd.github+json")
-        req.add_header("User-Agent", "mirror-parity")
-        if self.token:
-            req.add_header("Authorization", f"Bearer {self.token}")
-        try:
-            with urllib.request.urlopen(req, timeout=60) as resp:
-                return json.loads(resp.read().decode("utf-8"))
-        except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", "replace")[:300]
-            if exc.code in (401, 403):
-                hint = ""
-                if "rate limit" in detail.lower():
-                    hint = " (rate limited: set GITHUB_TOKEN)"
-                raise ParityError(f"HTTP {exc.code} for {url}{hint}: {detail}") from exc
-            if exc.code == 404:
-                raise ParityError(f"HTTP 404 for {url}: repository, ref or path not found") from exc
-            raise ParityError(f"HTTP {exc.code} for {url}: {detail}") from exc
-        except urllib.error.URLError as exc:
-            raise ParityError(f"cannot reach {url}: {exc.reason}") from exc
+        attempt = 0
+        while True:
+            attempt += 1
+            req = urllib.request.Request(url)
+            req.add_header("Accept", "application/vnd.github+json")
+            req.add_header("User-Agent", "mirror-parity")
+            if self.token:
+                req.add_header("Authorization", f"Bearer {self.token}")
+            try:
+                with urllib.request.urlopen(req, timeout=60) as resp:
+                    return json.loads(resp.read().decode("utf-8"))
+            except urllib.error.HTTPError as exc:
+                detail = exc.read().decode("utf-8", "replace")[:300]
+                rate_limited = exc.code == 403 and "rate limit" in detail.lower()
+                retryable = exc.code in RETRYABLE_STATUS or rate_limited
+                if retryable and attempt < self.max_attempts:
+                    time.sleep(self._retry_delay(exc, attempt))
+                    continue
+                if exc.code in (401, 403):
+                    hint = " (rate limited: set GITHUB_TOKEN)" if rate_limited else ""
+                    raise ParityError(f"HTTP {exc.code} for {url}{hint}: {detail}") from exc
+                if exc.code == 404:
+                    raise ParityError(
+                        f"HTTP 404 for {url}: repository, ref or path not found") from exc
+                raise ParityError(f"HTTP {exc.code} for {url}: {detail}") from exc
+            except (urllib.error.URLError, TimeoutError) as exc:
+                if attempt < self.max_attempts:
+                    time.sleep(self._retry_delay(None, attempt))
+                    continue
+                reason = getattr(exc, "reason", exc)
+                raise ParityError(f"cannot reach {url}: {reason}") from exc
 
     def default_branch(self, repo: str) -> str:
         owner, name = _split_repo(repo)
@@ -413,13 +452,20 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--token-env", default="GITHUB_TOKEN",
                         help="environment variable holding the token "
                              "(default: GITHUB_TOKEN)")
+    parser.add_argument("--max-attempts", type=int, default=4,
+                        help="attempts per request on 429/5xx/network errors "
+                             "(default: 4)")
+    parser.add_argument("--retry-delay", type=float, default=0.5,
+                        help="base backoff in seconds, doubled per attempt "
+                             "(default: 0.5)")
     parser.add_argument("--api-url", default=DEFAULT_API,
                         help=f"API base URL (default: {DEFAULT_API})")
     args = parser.parse_args(argv)
 
     try:
         token = os.environ.get(args.token_env, "") or os.environ.get("GH_TOKEN", "")
-        gh = GitHub(token or None, args.api_url)
+        gh = GitHub(token or None, args.api_url,
+                    max_attempts=args.max_attempts, base_delay=args.retry_delay)
 
         up_repo, up_ref = parse_target(args.upstream)
         mir_repo, mir_ref = parse_target(args.mirror)

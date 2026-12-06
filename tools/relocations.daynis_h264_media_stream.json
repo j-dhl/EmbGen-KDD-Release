@@ -1,0 +1,43 @@
+{
+  "_comment": "Relocation map for j-dhl/daynis_h264_media_stream vs daynis-olman/daynis_h264_media_stream@main. Derived from the actual .mirror-binary tree: seven single-part base64 payloads. Each part is base64 of the upstream file with no newlines (payload size is exactly ceil(len/3)*4).",
+  "relocations": [
+    {
+      "upstream": "doc/screenshot.png",
+      "mirror": [".mirror-binary/doc/screenshot.png.b64"],
+      "encoding": "base64"
+    },
+    {
+      "upstream": "example/web/favicon.png",
+      "mirror": [".mirror-binary/example/web/favicon.png.b64"],
+      "encoding": "base64"
+    },
+    {
+      "upstream": "example/web/icons/Icon-192.png",
+      "mirror": [".mirror-binary/example/web/icons/Icon-192.png.b64"],
+      "encoding": "base64"
+    },
+    {
+      "upstream": "example/web/icons/Icon-512.png",
+      "mirror": [".mirror-binary/example/web/icons/Icon-512.png.b64"],
+      "encoding": "base64"
+    },
+    {
+      "upstream": "example/web/icons/Icon-maskable-192.png",
+      "mirror": [".mirror-binary/example/web/icons/Icon-maskable-192.png.b64"],
+      "encoding": "base64"
+    },
+    {
+      "upstream": "example/web/icons/Icon-maskable-512.png",
+      "mirror": [".mirror-binary/example/web/icons/Icon-maskable-512.png.b64"],
+      "encoding": "base64"
+    },
+    {
+      "upstream": "test/fixtures/testsrc_320x240_30fps.h264",
+      "mirror": [".mirror-binary/test/fixtures/testsrc_320x240_30fps.h264.b64"],
+      "encoding": "base64"
+    }
+  ],
+  "mirror_only": [
+    ".mirror-binary/README.md"
+  ]
+}
