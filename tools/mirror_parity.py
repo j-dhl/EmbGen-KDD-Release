@@ -71,7 +71,6 @@ import urllib.parse
 import urllib.request
 
 DEFAULT_API = "https://api.github.com"
-LEAF_MODES = {"100644", "100755", "120000", "160000"}
 # Statuses worth retrying: transient server errors and throttling.
 RETRYABLE_STATUS = {429, 500, 502, 503, 504}
 
@@ -135,12 +134,22 @@ class GitHub:
                 if retryable and attempt < self.max_attempts:
                     time.sleep(self._retry_delay(exc, attempt))
                     continue
-                if exc.code in (401, 403):
-                    hint = " (rate limited: set GITHUB_TOKEN)" if rate_limited else ""
-                    raise ParityError(f"HTTP {exc.code} for {url}{hint}: {detail}") from exc
-                if exc.code == 404:
+                if exc.code == 401:
                     raise ParityError(
-                        f"HTTP 404 for {url}: repository, ref or path not found") from exc
+                        f"HTTP 401 for {url}: bad credentials; the token is invalid, "
+                        f"expired or has no access: {detail}") from exc
+                if exc.code == 403:
+                    hint = " (rate limited: set GITHUB_TOKEN)" if rate_limited else ""
+                    raise ParityError(f"HTTP 403 for {url}{hint}: {detail}") from exc
+                if exc.code == 404:
+                    if self.token:
+                        hint = ("repository, ref or path not found (a token is set, so "
+                                "check it can read this repository)")
+                    else:
+                        hint = ("repository, ref or path not found; private "
+                                "repositories need GITHUB_TOKEN, set it in the "
+                                "environment or pass --token-env")
+                    raise ParityError(f"HTTP 404 for {url}: {hint}") from exc
                 raise ParityError(f"HTTP {exc.code} for {url}: {detail}") from exc
             except (urllib.error.URLError, TimeoutError) as exc:
                 if attempt < self.max_attempts:
@@ -167,10 +176,15 @@ class GitHub:
     def blob_bytes(self, repo: str, blob_sha: str) -> bytes:
         owner, name = _split_repo(repo)
         data = self._request(f"/repos/{owner}/{name}/git/blobs/{blob_sha}")
+        if data.get("encoding") != "base64":
+            # GitHub returns encoding "none" with empty content above the
+            # contents API size limit. Decoding that would silently compare
+            # an empty payload, so refuse instead.
+            raise ParityError(
+                f"blob {blob_sha} was not returned inline by the contents API "
+                f"(encoding={data.get('encoding')!r}, size={data.get('size')!r})")
         content = data.get("content", "")
-        if data.get("encoding") == "base64":
-            return base64.b64decode("".join(content.split()))
-        return content.encode("utf-8", "surrogateescape")
+        return base64.b64decode("".join(content.split()))
 
 
 def _split_repo(spec: str) -> tuple[str, str]:
@@ -251,21 +265,6 @@ def is_leaf(entry: dict) -> bool:
     return entry["type"] != "tree"
 
 
-def has_missing_ancestor(path: str, mirror: dict) -> bool:
-    """True when an ancestor of path is absent or is not a directory.
-
-    Kept for callers that want cascade suppression; the report itself is
-    per entry, so a missing directory shows up as one line per file.
-    """
-    parts = path.split("/")
-    for i in range(1, len(parts)):
-        ancestor = "/".join(parts[:i])
-        node = mirror.get(ancestor)
-        if node is None or node["type"] != "tree":
-            return True
-    return False
-
-
 # --------------------------------------------------------------------------- #
 # Relocation map
 # --------------------------------------------------------------------------- #
@@ -327,9 +326,17 @@ def compare(upstream: dict, mirror: dict, relocations: dict, allow_extra: list[s
 
     for path in sorted(upstream):
         entry = upstream[path]
-        if not is_leaf(entry) or path in specs:
+        if path in specs:
             continue
         node = mirror.get(path)
+        if not is_leaf(entry):
+            # A directory replaced by a file cannot be seen from the leaf
+            # loops: the upstream side skips trees and the mirror side skips
+            # paths that exist upstream.
+            if node is not None and is_leaf(node):
+                findings.append({"kind": "type", "path": path,
+                                 "upstream": entry, "mirror": node})
+            continue
         if node is None:
             findings.append({"kind": "missing", "path": path,
                              "upstream": entry, "mirror": None})

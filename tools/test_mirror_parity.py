@@ -178,6 +178,36 @@ class TruncatedTreeFallbackTest(unittest.TestCase):
         self.assertEqual(len(walked), 14)
 
 
+class CompareTypeTest(unittest.TestCase):
+    def setUp(self):
+        self.empty = {"relocations": [], "mirror_only": []}
+
+    def test_directory_replaced_by_file_is_reported(self):
+        upstream = {"docs": {"mode": "040000", "type": "tree", "sha": "T"}}
+        mirror = {"docs": {"mode": "100644", "type": "blob", "sha": "B"}}
+        kinds = [f["kind"] for f in mp.compare(upstream, mirror, self.empty, [])]
+        self.assertEqual(kinds, ["type"],
+                         "upstream tree vs mirror blob must not be silently ignored")
+
+    def test_file_replaced_by_directory_is_reported(self):
+        upstream = {"docs": {"mode": "100644", "type": "blob", "sha": "B"}}
+        mirror = {"docs": {"mode": "040000", "type": "tree", "sha": "T"}}
+        kinds = [f["kind"] for f in mp.compare(upstream, mirror, self.empty, [])]
+        self.assertEqual(kinds, ["type"])
+
+    def test_identical_trees_report_nothing(self):
+        node = {"mode": "040000", "type": "tree", "sha": "T"}
+        self.assertEqual(mp.compare({"docs": node}, {"docs": node}, self.empty, []), [])
+
+    def test_blob_not_returned_inline_is_an_error(self):
+        gh = mp.GitHub(None)
+        with mock.patch.object(gh, "_request",
+                               return_value={"encoding": "none", "content": ""}):
+            with self.assertRaises(mp.ParityError) as ctx:
+                gh.blob_bytes("owner/repo", "abc123")
+        self.assertIn("not returned inline", str(ctx.exception))
+
+
 def _response(payload: dict):
     class _Resp:
         def __enter__(self):
@@ -254,8 +284,34 @@ class HttpRetryTest(unittest.TestCase):
                 mock.patch.object(mp.time, "sleep", slept.append):
             with self.assertRaises(mp.ParityError) as ctx:
                 gh._request("/x")
-        self.assertIn("404", str(ctx.exception))
+        message = str(ctx.exception)
+        self.assertIn("404", message)
+        self.assertIn("GITHUB_TOKEN", message,
+                      "without a token the 404 must explain that private repos need one")
         self.assertEqual(slept, [], "a missing repo/ref must fail immediately")
+
+    def test_401_names_bad_credentials(self):
+        def fake_urlopen(req, timeout=60):
+            raise _http_error(req.full_url, 401, b'{"message":"Bad credentials"}')
+
+        gh = mp.GitHub("bad-token", base_delay=0.01)
+        with mock.patch.object(mp.urllib.request, "urlopen", fake_urlopen):
+            with self.assertRaises(mp.ParityError) as ctx:
+                gh._request("/x")
+        self.assertIn("bad credentials", str(ctx.exception))
+
+    def test_404_with_token_suggests_access_problem(self):
+        def fake_urlopen(req, timeout=60):
+            raise _http_error(req.full_url, 404, b'{"message":"Not Found"}')
+
+        gh = mp.GitHub("dummy-token", base_delay=0.01)
+        with mock.patch.object(mp.urllib.request, "urlopen", fake_urlopen):
+            with self.assertRaises(mp.ParityError) as ctx:
+                gh._request("/x")
+        message = str(ctx.exception)
+        self.assertIn("check it can read this repository", message)
+        self.assertNotIn("private repositories need GITHUB_TOKEN", message,
+                         "do not blame the token's absence when one is set")
 
     def test_gives_up_after_max_attempts(self):
         gh = mp.GitHub(None, max_attempts=3, base_delay=0.01, max_delay=0.01)
