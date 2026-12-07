@@ -16,6 +16,9 @@ A leg reads both repositories through the checker, so --backend git gives the
 whole pass for free: every side is an anonymous clone listed with `git ls-tree`
 and the REST API is never called. Use --backend api for private mirrors.
 
+Each leg also reports which backend read it, so an --backend auto fallback to
+the API (the only path that spends quota) is visible instead of silent.
+
 Usage:
     export GITHUB_TOKEN=...        # read access to the private mirrors
     python tools/run_mirror_matrix.py
@@ -44,6 +47,7 @@ DEFAULT_LEDGER = os.path.join(HERE, "mirror_ledger.json")
 STATUS = {0: "PARITY", 1: "MISMATCH", 2: "ERROR"}
 COMMIT_RE = re.compile(r"^(upstream|mirror)\s+\S+\s+commit=([0-9a-f]{8})\b",
                        re.MULTILINE)
+BACKEND_RE = re.compile(r"^backend\s+(\w+)", re.MULTILINE)
 
 
 class MatrixError(Exception):
@@ -95,6 +99,12 @@ def commit_prefixes(text: str) -> dict:
     for side, sha in COMMIT_RE.findall(text):
         found.setdefault(side, sha)
     return found
+
+
+def backend_of(text: str) -> str | None:
+    """Return the backend a leg reports, or None when it reported none."""
+    match = BACKEND_RE.search(text)
+    return match.group(1) if match else None
 
 
 def ledger_note(recorded: dict | None, upstream_prefix: str | None,
@@ -194,6 +204,7 @@ def main(argv: list[str] | None = None) -> int:
             "name": leg["name"],
             "exit": completed.returncode,
             "status": STATUS.get(completed.returncode, "ERROR"),
+            "backend": backend_of(completed.stdout),
             "summary": last_meaningful_line(completed.stdout),
             "stderr": completed.stderr.strip(),
         }
@@ -211,7 +222,7 @@ def main(argv: list[str] | None = None) -> int:
                     print(completed.stderr.rstrip())
                 print()
             print(f"{leg['name']:<32} exit={result['exit']}  {result['status']}"
-                  f"  {result['summary']}")
+                  f"  backend={result['backend'] or '?'}  {result['summary']}")
             if note:
                 print(f"{'':<32} ledger: {note}")
             if completed.returncode == 2 and completed.stderr.strip():
@@ -222,9 +233,16 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"legs": results, "overall_exit": overall}, indent=2))
     else:
         counts = {code: sum(1 for r in results if r["exit"] == code) for code in (0, 1, 2)}
+        git_legs = sum(1 for r in results if r["backend"] == "git")
+        api_legs = [r["name"] for r in results if r["backend"] == "api"]
         print()
+        if api_legs and args.backend == "auto":
+            print(f"note: {len(api_legs)} leg(s) fell back to the REST API and spent "
+                  f"quota ({', '.join(api_legs)}); only public repositories can "
+                  f"be read with git, and --backend api says so on purpose")
         print(f"{len(results)} leg(s): {counts[0]} parity, {counts[1]} mismatch, "
               f"{counts[2]} error -> overall exit {overall}")
+        print(f"backends: {git_legs} git, {len(api_legs)} api")
     return overall
 
 

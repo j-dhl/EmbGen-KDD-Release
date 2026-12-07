@@ -25,6 +25,7 @@ import mirror_parity as mp
 
 
 REPORT_MATCH = """\
+backend   git  (anonymous git, no API requests)
 upstream  daynis-olman/thing@main  commit=aaaaaaaa tree=bbbbbbbb entries=4
 mirror    j-dhl/thing@main  commit=cccccccc tree=dddddddd entries=5
 relocations 2
@@ -33,6 +34,7 @@ RESULT: PARITY (no content or mode differences)
 """
 
 REPORT_MOVED = """\
+backend   api
 upstream  daynis-olman/thing@main  commit=eeeeeeee tree=ffffffff entries=6
 mirror    j-dhl/thing@main  commit=cccccccc tree=dddddddd entries=5
 relocations 2
@@ -86,6 +88,15 @@ class CommitPrefixTest(unittest.TestCase):
 
     def test_no_report_yields_nothing(self):
         self.assertEqual(rr.commit_prefixes(""), {})
+
+
+class BackendReportTest(unittest.TestCase):
+    def test_backend_line_is_read_from_the_report(self):
+        self.assertEqual(rr.backend_of(REPORT_MATCH), "git")
+        self.assertEqual(rr.backend_of(REPORT_MOVED), "api")
+
+    def test_missing_backend_line_is_none(self):
+        self.assertIsNone(rr.backend_of("RESULT: PARITY (no content or mode differences)"))
 
 
 class RunnerEndToEndTest(unittest.TestCase):
@@ -162,6 +173,32 @@ class RunnerEndToEndTest(unittest.TestCase):
         with open(self.argv_log, "r", encoding="utf-8") as handle:
             argv = json.load(handle)
         self.assertEqual(argv[argv.index("--backend") + 1], "auto")
+
+    def test_backend_is_reported_for_each_leg(self):
+        output = self._run()
+        self.assertIn("backend=git", output)
+        self.assertIn("backends: 1 git, 0 api", output)
+
+    def test_auto_fallback_to_the_api_is_flagged(self):
+        self._write_stub(REPORT_MOVED)
+        output = self._run()
+        self.assertIn("backend=api", output)
+        self.assertIn("fell back to the REST API", output,
+                      "a silent fallback would start spending quota again")
+
+    def test_explicit_api_backend_is_not_flagged(self):
+        self._write_stub(REPORT_MOVED)
+        output = self._run("--backend", "api")
+        self.assertIn("backend=api", output)
+        self.assertNotIn("fell back to the REST API", output,
+                         "asking for the API is not a fallback")
+
+    def test_backend_reaches_the_summary_json(self):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rr.main(["--matrix", self.matrix, "--no-ledger", "--json"])
+        payload = json.loads(buf.getvalue())
+        self.assertEqual(payload["legs"][0]["backend"], "git")
 
     def test_no_ledger_disables_the_flag_entirely(self):
         buf = io.StringIO()

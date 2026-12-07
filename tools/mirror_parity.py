@@ -214,6 +214,10 @@ class GitHub:
         content = data.get("content", "")
         return base64.b64decode("".join(content.split()))
 
+    def entries(self, repo: str, ref: str | None) -> tuple[dict, dict]:
+        """Return (info, entries); the same shape GitClone.entries produces."""
+        return list_entries(self, repo, ref)
+
 
 def _split_repo(spec: str) -> tuple[str, str]:
     if spec.count("/") != 1:
@@ -237,53 +241,39 @@ def parse_target(text: str) -> tuple[str, str | None]:
 class GitClone:
     """Read a public repository with git alone, spending no API quota.
 
-    `git clone --bare` followed by `git ls-tree -r -t` yields exactly what the
-    tree API yields: the same paths, modes, blob SHAs and root tree SHA, in one
-    object per path including the directories. Blob contents for relocated
-    files come out of the clone itself, so a full matrix pass makes zero REST
-    requests and cannot be throttled by a quota shared with anyone else.
+    `git clone --bare` plus `git ls-tree -r -t` yields what the tree API
+    yields: the same paths, modes, blob SHAs and root tree SHA. Blob contents
+    for relocated files come out of the clone itself, so a pass makes no REST
+    requests at all.
 
-    The clone is anonymous: git is never handed a credential and prompts are
-    disabled, so a private repository fails immediately with the pointer to
-    --backend api, which is the route that can use a token.
+    git is never handed a credential and prompts are disabled, so a private
+    repository fails immediately with the pointer to --backend api. The clone
+    is full rather than blob-filtered because the ref under test may be any
+    commit, and one download beats a lazy fetch per blob at these sizes.
 
-    The clone is full rather than blob-filtered, because the ref under test may
-    be any commit and lazily fetching one blob at a time costs more round trips
-    than these repositories cost to download whole.
-
-    It exposes the subset of the GitHub client the comparison uses (entries
-    and blob_bytes), which keeps one comparison path for both backends.
+    It exposes the same entries/blob_bytes surface as the GitHub client, so one
+    comparison path serves both backends.
     """
 
     def __init__(self, base_url: str = "https://github.com",
-                 timeout: float = 300.0, git: str = "git",
-                 workdir: str | None = None):
+                 timeout: float = 300.0):
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
-        self.git = git
-        self._dir = workdir or tempfile.mkdtemp(prefix="mirror-parity-")
+        self._dir = tempfile.mkdtemp(prefix="mirror-parity-")
         self._clones: dict[str, str] = {}
 
     def close(self) -> None:
         shutil.rmtree(self._dir, ignore_errors=True)
-        self._clones.clear()
-
-    def __enter__(self) -> "GitClone":
-        return self
-
-    def __exit__(self, *exc) -> bool:
-        self.close()
-        return False
 
     def _run(self, args: list[str], cwd: str | None = None) -> bytes:
         env = dict(os.environ)
         env["GIT_TERMINAL_PROMPT"] = "0"
         env["GIT_CONFIG_NOSYSTEM"] = "1"
         try:
-            proc = subprocess.run([self.git, *args], cwd=cwd, env=env,
+            proc = subprocess.run(["git", *args], cwd=cwd, env=env,
                                   capture_output=True, timeout=self.timeout)
         except FileNotFoundError as exc:
-            raise ParityError(f"cannot run {self.git!r}: {exc}") from exc
+            raise ParityError(f"cannot run git: {exc}") from exc
         except subprocess.TimeoutExpired as exc:
             raise ParityError(
                 f"git {args[0]} timed out after {self.timeout:g}s") from exc
@@ -299,7 +289,6 @@ class GitClone:
         owner, name = _split_repo(repo)
         url = f"{self.base_url}/{owner}/{name}"
         dest = os.path.join(self._dir, f"{owner}-{name}.git")
-        shutil.rmtree(dest, ignore_errors=True)
         try:
             self._run(["clone", "--bare", "--quiet", url, dest])
         except ParityError as exc:
@@ -311,18 +300,13 @@ class GitClone:
         return dest
 
     def _rev(self, path: str, ref: str, kind: str) -> str:
-        out = self._run(["rev-parse", "--verify", f"{ref}^{{{kind}}}"], cwd=path)
-        sha = out.decode().strip()
-        if not sha:
-            raise ParityError(f"cannot resolve {ref} to a {kind}")
-        return sha
+        return self._run(["rev-parse", "--verify", f"{ref}^{{{kind}}}"],
+                         cwd=path).decode().strip()
 
     def default_branch(self, repo: str) -> str:
         path = self._clone(repo)
-        name = self._run(["symbolic-ref", "--short", "HEAD"], cwd=path).decode().strip()
-        if not name:
-            raise ParityError(f"cannot determine the default branch of {repo}")
-        return name
+        return self._run(["symbolic-ref", "--short", "HEAD"],
+                         cwd=path).decode().strip()
 
     def entries(self, repo: str, ref: str | None) -> tuple[dict, dict]:
         """Return (info, entries), the same shapes list_entries produces."""
@@ -663,6 +647,14 @@ def write_ledger(path: str, key: str, up_repo: str, up_info: dict,
     return True
 
 
+def make_source(backend: str, args: argparse.Namespace, token: str):
+    """Build one reader. Both expose entries() and blob_bytes()."""
+    if backend == "git":
+        return GitClone(args.git_url_base, timeout=args.clone_timeout)
+    return GitHub(token or None, args.api_url,
+                  max_attempts=args.max_attempts, base_delay=args.retry_delay)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Report content and mode differences between a GitHub "
@@ -708,36 +700,28 @@ def main(argv: list[str] | None = None) -> int:
                              "(default: the mirror repository name)")
     args = parser.parse_args(argv)
 
-    clone: GitClone | None = None
+    source = None
     try:
         token = os.environ.get(args.token_env, "") or os.environ.get("GH_TOKEN", "")
         up_repo, up_ref = parse_target(args.upstream)
         mir_repo, mir_ref = parse_target(args.mirror)
         relocations = load_relocations(args.relocations)
-        source = None
-        backend = "api"
 
-        if args.backend in ("auto", "git"):
+        # 'auto' is a fallback list, not a branch: read with git, and use the
+        # API only if that fails. Both readers expose entries(), so the reading
+        # below is written once.
+        backends = ["git", "api"] if args.backend == "auto" else [args.backend]
+        for backend in backends:
             try:
-                clone = GitClone(args.git_url_base, timeout=args.clone_timeout)
-                up_info, up_entries = clone.entries(up_repo, up_ref)
-                mir_info, mir_entries = clone.entries(mir_repo, mir_ref)
-                source, backend = clone, "git"
+                source = make_source(backend, args, token)
+                up_info, up_entries = source.entries(up_repo, up_ref)
+                mir_info, mir_entries = source.entries(mir_repo, mir_ref)
+                break
             except ParityError as exc:
-                if clone is not None:
-                    clone.close()
-                    clone = None
-                if args.backend == "git":
+                if backend == backends[-1]:
                     raise
                 print(f"note: anonymous git read failed ({exc}); falling back "
                       f"to the API", file=sys.stderr)
-
-        if source is None:
-            gh = GitHub(token or None, args.api_url,
-                        max_attempts=args.max_attempts, base_delay=args.retry_delay)
-            up_info, up_entries = list_entries(gh, up_repo, up_ref)
-            mir_info, mir_entries = list_entries(gh, mir_repo, mir_ref)
-            source = gh
 
         findings = compare(up_entries, mir_entries, relocations, args.allow_extra,
                            source=source, mirror_repo=mir_repo)
@@ -745,8 +729,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     finally:
-        if clone is not None:
-            clone.close()
+        if isinstance(source, GitClone):
+            source.close()
 
     summary: dict[str, int] = {}
     for finding in findings:

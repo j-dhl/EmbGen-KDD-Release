@@ -213,6 +213,17 @@ class CompareTypeTest(unittest.TestCase):
         self.assertIn("not returned inline", str(ctx.exception))
 
 
+class BackendSurfaceTest(unittest.TestCase):
+    """main() reads both backends through source.entries()."""
+
+    def test_github_entries_delegates_to_list_entries(self):
+        gh = mp.GitHub(None)
+        with mock.patch.object(mp, "list_entries",
+                               return_value=("info", "entries")) as fake:
+            self.assertEqual(gh.entries("owner/repo", "main"), ("info", "entries"))
+        fake.assert_called_once_with(gh, "owner/repo", "main")
+
+
 def _response(payload: dict):
     class _Resp:
         def __enter__(self):
@@ -605,11 +616,16 @@ class GitCloneBackendTest(unittest.TestCase):
             def close(self):
                 pass
 
+        class FakeApi:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def entries(self, repo, ref):
+                return info, entries
+
         err = io.StringIO()
         with mock.patch.object(mp, "GitClone", BrokenClone), \
-                mock.patch.object(mp, "GitHub", lambda *a, **k: object()), \
-                mock.patch.object(mp, "list_entries",
-                                  lambda gh, repo, ref: (info, entries)), \
+                mock.patch.object(mp, "GitHub", FakeApi), \
                 contextlib.redirect_stderr(err), \
                 contextlib.redirect_stdout(io.StringIO()):
             code = mp.main(["--upstream", "daynis-olman/thing@main",
