@@ -264,7 +264,7 @@ class HttpRetryTest(unittest.TestCase):
 
         gh = mp.GitHub(None, max_attempts=max_attempts, base_delay=0.01,
                        max_delay=max_delay)
-        with mock.patch.object(mp.urllib.request, "urlopen", fake_urlopen), \
+        with mock.patch.object(mp, "_open", fake_urlopen), \
                 mock.patch.object(mp.time, "sleep", slept.append):
             return gh._request("/x"), state["calls"], slept
 
@@ -299,7 +299,7 @@ class HttpRetryTest(unittest.TestCase):
             raise _http_error(req.full_url, 503, b"unavailable", headers)
 
         gh = mp.GitHub(None, max_attempts=4, base_delay=0.01, max_delay=1.0)
-        with mock.patch.object(mp.urllib.request, "urlopen", fake_urlopen), \
+        with mock.patch.object(mp, "_open", fake_urlopen), \
                 mock.patch.object(mp.time, "sleep", slept.append):
             with self.assertRaises(mp.ParityError):
                 gh._request("/x")
@@ -318,7 +318,7 @@ class HttpRetryTest(unittest.TestCase):
             raise _http_error(req.full_url, 403, b"API rate limit exceeded", headers)
 
         gh = mp.GitHub(None, max_attempts=4, base_delay=0.01, max_delay=8.0)
-        with mock.patch.object(mp.urllib.request, "urlopen", fake_urlopen), \
+        with mock.patch.object(mp, "_open", fake_urlopen), \
                 mock.patch.object(mp.time, "sleep", slept.append):
             with self.assertRaises(mp.ParityError) as ctx:
                 gh._request("/x")
@@ -338,7 +338,7 @@ class HttpRetryTest(unittest.TestCase):
             raise _http_error(req.full_url, 404, b'{"message":"Not Found"}')
 
         gh = mp.GitHub(None, base_delay=0.01)
-        with mock.patch.object(mp.urllib.request, "urlopen", fake_urlopen), \
+        with mock.patch.object(mp, "_open", fake_urlopen), \
                 mock.patch.object(mp.time, "sleep", slept.append):
             with self.assertRaises(mp.ParityError) as ctx:
                 gh._request("/x")
@@ -353,7 +353,7 @@ class HttpRetryTest(unittest.TestCase):
             raise _http_error(req.full_url, 401, b'{"message":"Bad credentials"}')
 
         gh = mp.GitHub("bad-token", base_delay=0.01)
-        with mock.patch.object(mp.urllib.request, "urlopen", fake_urlopen):
+        with mock.patch.object(mp, "_open", fake_urlopen):
             with self.assertRaises(mp.ParityError) as ctx:
                 gh._request("/x")
         self.assertIn("bad credentials", str(ctx.exception))
@@ -363,7 +363,7 @@ class HttpRetryTest(unittest.TestCase):
             raise _http_error(req.full_url, 404, b'{"message":"Not Found"}')
 
         gh = mp.GitHub("dummy-token", base_delay=0.01)
-        with mock.patch.object(mp.urllib.request, "urlopen", fake_urlopen):
+        with mock.patch.object(mp, "_open", fake_urlopen):
             with self.assertRaises(mp.ParityError) as ctx:
                 gh._request("/x")
         message = str(ctx.exception)
@@ -379,7 +379,7 @@ class HttpRetryTest(unittest.TestCase):
             calls["n"] += 1
             raise _http_error(req.full_url, 503, b"unavailable")
 
-        with mock.patch.object(mp.urllib.request, "urlopen", fake_urlopen), \
+        with mock.patch.object(mp, "_open", fake_urlopen), \
                 mock.patch.object(mp.time, "sleep", lambda _d: None):
             with self.assertRaises(mp.ParityError) as ctx:
                 gh._request("/x")
@@ -657,7 +657,7 @@ class GitCloneBackendTest(unittest.TestCase):
             raise AssertionError("the git backend must not touch the REST API")
 
         out = io.StringIO()
-        with mock.patch.object(mp.urllib.request, "urlopen", forbidden), \
+        with mock.patch.object(mp, "_open", forbidden), \
                 contextlib.redirect_stdout(out):
             code = mp.main(["--backend", "git",
                             "--upstream", f"{up.repo}@main",

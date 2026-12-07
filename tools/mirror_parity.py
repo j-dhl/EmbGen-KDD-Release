@@ -113,6 +113,58 @@ class ParityError(Exception):
     """Fatal problem: bad input, authentication failure or unreachable API."""
 
 
+def _origin(url: str) -> tuple[str, str, int | None]:
+    """(scheme, host, port) of a URL, with the default port made explicit."""
+    parts = urllib.parse.urlsplit(url)
+    scheme = (parts.scheme or "").lower()
+    host = (parts.hostname or "").lower()
+    return scheme, host, parts.port or {"http": 80, "https": 443}.get(scheme)
+
+
+def _redact_url(url: str) -> str:
+    """Hide any userinfo in a URL before it reaches a log or an error message."""
+    parts = urllib.parse.urlsplit(url)
+    if not parts.username and not parts.password:
+        return url
+    host = parts.hostname or ""
+    if parts.port:
+        host = f"{host}:{parts.port}"
+    return urllib.parse.urlunsplit((parts.scheme, f"***@{host}", parts.path,
+                                    parts.query, parts.fragment))
+
+
+class _SameOriginRedirect(urllib.request.HTTPRedirectHandler):
+    """Follow redirects, but never forward the credential to another origin.
+
+    urllib copies every request header onto the redirected request, so a
+    response that points at another host would otherwise hand it the bearer
+    token. GitHub does not need a cross-origin hop for the endpoints used here,
+    and a 404 from a stripped retry is the right answer to a redirect that
+    asks for one.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None and _origin(new.full_url) != _origin(req.full_url):
+            new.remove_header("Authorization")
+        return new
+
+
+_OPENER: urllib.request.OpenerDirector | None = None
+
+
+def _opener() -> urllib.request.OpenerDirector:
+    global _OPENER
+    if _OPENER is None:
+        _OPENER = urllib.request.build_opener(_SameOriginRedirect())
+    return _OPENER
+
+
+def _open(req: urllib.request.Request, timeout: float = 60):
+    """The one transport seam, so a test can answer a request without a socket."""
+    return _opener().open(req, timeout=timeout)
+
+
 # --------------------------------------------------------------------------- #
 # GitHub access
 # --------------------------------------------------------------------------- #
@@ -262,7 +314,12 @@ class GitHub:
             self.quota["limit"] = limit
         if reset is not None:
             self.quota["reset"] = reset
-        if remaining is None:
+        # A header that goes up, or below zero, or beyond the limit, is not a
+        # measurement: treating it as one would invent a budget drop that never
+        # happened. Only a plausible value is recorded.
+        if remaining is None or remaining < 0:
+            return
+        if limit is not None and remaining > limit:
             return
         previous = self.quota["remaining"]
         self.quota["remaining"] = remaining
@@ -349,6 +406,7 @@ class GitHub:
 
     def _fetch(self, path: str) -> dict:
         url = f"{self.api_url}{path}"
+        shown = _redact_url(url)
         key = self._cache_key(path)
         entry = self._cache.get(key)
         etag = entry.get("etag") if isinstance(entry, dict) else None
@@ -364,8 +422,18 @@ class GitHub:
             if etag:
                 req.add_header("If-None-Match", etag)
             try:
-                with urllib.request.urlopen(req, timeout=60) as resp:
-                    payload = json.loads(resp.read().decode("utf-8"))
+                with _open(req, timeout=60) as resp:
+                    try:
+                        payload = json.loads(resp.read().decode("utf-8"))
+                    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                        raise ParityError(
+                            f"response body from {shown} is not JSON: {exc}") from exc
+                    if not isinstance(payload, dict):
+                        # Every endpoint used here returns an object. A list or a
+                        # scalar would blow up later as an AttributeError.
+                        raise ParityError(
+                            f"unexpected JSON from {shown}: expected an object, "
+                            f"got {type(payload).__name__}")
                     self._record_quota(resp.headers, 200)
                     self._remember(key, resp.headers.get("ETag"), payload)
                     return payload
@@ -377,7 +445,7 @@ class GitHub:
                         self.stats["not_modified"] += 1
                         return entry["body"]
                     raise ParityError(
-                        f"HTTP 304 for {url} but nothing is cached for it; "
+                        f"HTTP 304 for {shown} but nothing is cached for it; "
                         f"delete {self.cache_path} and retry") from exc
                 detail = exc.read().decode("utf-8", "replace")[:300]
                 rate_limited = exc.code == 403 and "rate limit" in detail.lower()
@@ -389,13 +457,13 @@ class GitHub:
                         continue
                 if exc.code == 401:
                     raise ParityError(
-                        f"HTTP 401 for {url}: bad credentials; the token is invalid, "
+                        f"HTTP 401 for {shown}: bad credentials; the token is invalid, "
                         f"expired or has no access: {detail}") from exc
                 if exc.code == 403:
                     if rate_limited:
-                        raise ParityError(f"HTTP 403 for {url}: "
+                        raise ParityError(f"HTTP 403 for {shown}: "
                                           f"{self._budget_hint(exc.headers)}") from exc
-                    raise ParityError(f"HTTP 403 for {url}: {detail}") from exc
+                    raise ParityError(f"HTTP 403 for {shown}: {detail}") from exc
                 if exc.code == 404:
                     if self.token:
                         hint = ("repository, ref or path not found (a token is set, so "
@@ -404,8 +472,8 @@ class GitHub:
                         hint = ("repository, ref or path not found; private "
                                 "repositories need GITHUB_TOKEN, set it in the "
                                 "environment or pass --token-env")
-                    raise ParityError(f"HTTP 404 for {url}: {hint}") from exc
-                raise ParityError(f"HTTP {exc.code} for {url}: {detail}") from exc
+                    raise ParityError(f"HTTP 404 for {shown}: {hint}") from exc
+                raise ParityError(f"HTTP {exc.code} for {shown}: {detail}") from exc
             except (urllib.error.URLError, TimeoutError) as exc:
                 if attempt < self.max_attempts:
                     delay = self._retry_delay(None, attempt)
@@ -413,7 +481,7 @@ class GitHub:
                         time.sleep(delay)
                         continue
                 reason = getattr(exc, "reason", exc)
-                raise ParityError(f"cannot reach {url}: {reason}") from exc
+                raise ParityError(f"cannot reach {shown}: {reason}") from exc
 
     def default_branch(self, repo: str) -> str:
         owner, name = _split_repo(repo)
@@ -422,7 +490,10 @@ class GitHub:
     def commit_tree(self, repo: str, ref: str) -> tuple[str, str]:
         """Return (commit_sha, root_tree_sha) for a branch, tag or commit."""
         owner, name = _split_repo(repo)
-        data = self._request(f"/repos/{owner}/{name}/commits/{urllib.parse.quote(ref)}")
+        # safe="" is deliberate: a ref with a slash or ".." must be encoded into
+        # one path segment, not allowed to rewrite the request path.
+        data = self._request(
+            f"/repos/{owner}/{name}/commits/{urllib.parse.quote(ref, safe='')}")
         return data["sha"], data["commit"]["tree"]["sha"]
 
     def tree(self, repo: str, tree_sha: str, recursive: bool) -> dict:

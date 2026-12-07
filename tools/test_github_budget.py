@@ -111,7 +111,7 @@ class BudgetTest(unittest.TestCase):
 
     def _client(self, server: Server, token: str | None = None,
                 cache: str | None = None) -> mp.GitHub:
-        patcher = mock.patch.object(mp.urllib.request, "urlopen", server.urlopen)
+        patcher = mock.patch.object(mp, "_open", server.urlopen)
         patcher.start()
         self.addCleanup(patcher.stop)
         return mp.GitHub(token, cache_path=cache or self.cache)
@@ -195,7 +195,7 @@ class BudgetTest(unittest.TestCase):
                                          io.BytesIO(b""))
 
         gh = mp.GitHub(None, cache_path=self.cache)
-        with mock.patch.object(mp.urllib.request, "urlopen", urlopen):
+        with mock.patch.object(mp, "_open", urlopen):
             with self.assertRaises(mp.ParityError) as ctx:
                 gh._request("/x")
         self.assertIn("304", str(ctx.exception))
