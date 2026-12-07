@@ -21,11 +21,20 @@ import threading
 # Add parent directory to path
 sys.path.append(str(Path(__file__).parent.parent))
 
-# Import only required metric modules
-from bleu import compute_bleu1, compute_bleu2, compute_bleu4, set_nltk_data_path as set_bleu_nltk_path
-from meteor import compute_meteor_score, set_nltk_data_path as set_meteor_nltk_path
-from rouge import compute_rouge_scores, set_nltk_data_path as set_rouge_nltk_path
-from EmbeddingSimilarity import compute_embedding_similarity
+# Import only required metric modules. These four are siblings in this
+# directory: relative imports resolve them when the module is imported as
+# evals.pipeline, while running this file as a script puts its own directory on
+# sys.path and needs the absolute form.
+if __package__:
+    from .bleu import compute_bleu1, compute_bleu2, compute_bleu4, set_nltk_data_path as set_bleu_nltk_path
+    from .meteor import compute_meteor_score, set_nltk_data_path as set_meteor_nltk_path
+    from .rouge import compute_rouge_scores, set_nltk_data_path as set_rouge_nltk_path
+    from .EmbeddingSimilarity import compute_embedding_similarity
+else:
+    from bleu import compute_bleu1, compute_bleu2, compute_bleu4, set_nltk_data_path as set_bleu_nltk_path
+    from meteor import compute_meteor_score, set_nltk_data_path as set_meteor_nltk_path
+    from rouge import compute_rouge_scores, set_nltk_data_path as set_rouge_nltk_path
+    from EmbeddingSimilarity import compute_embedding_similarity
 from utils.llm_utils import query_llm_with_retry
 from utils.data_utils import load_config
 from utils.eval_utils import extract_question_content, extract_answer_content, extract_experiment_name_from_s3_path, construct_parquet_filename, download_from_s3_async, read_parquet_file

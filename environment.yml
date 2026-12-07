@@ -67,7 +67,7 @@ dependencies:
   - tk=8.6.13
   - tornado=6.4
   - traitlets=5.14.2
-  - typing_extensions=4.10.0
+  - typing_extensions=4.16.0
   - wcwidth=0.2.13
   - wheel=0.43.0
   - xz=5.2.6
@@ -91,7 +91,7 @@ dependencies:
     - fsspec==2025.2.0
     - huggingface-hub==0.28.1
     - hdbscan>=0.8.29
-    - idna==3.10
+    - idna==3.21
     - jinja2==3.1.5
     - joblib==1.4.2
     - kiwisolver==1.4.8
@@ -116,10 +116,13 @@ dependencies:
     - sympy==1.13.1
     - threadpoolctl==3.5.0
     - tokenizers==0.21.0
-    - torch==2.6.0
+    # CPU-only wheel; it is published only on PyTorch's CPU index, hence the
+    # index line. PyPI's `torch==2.6.0` is the CUDA build and drags in ~2 GB of
+    # nvidia-* wheels.
+    - --extra-index-url https://download.pytorch.org/whl/cpu
+    - torch==2.6.0+cpu
     - tqdm==4.67.1
     - transformers==4.48.3
-    - triton==3.2.0
     - tzdata==2025.1
     - urllib3==2.3.0
     - yarl==1.18.3
@@ -128,5 +131,7 @@ dependencies:
     - python-dotenv
     - rouge-score
     - seaborn>=0.11.0
-    - sentence-transformers
+    # 3.x: 5.x and later pull `kernels`, which needs huggingface-hub>=1.32 and
+    # cannot coexist with transformers==4.48.3 below.
+    - sentence-transformers==3.4.1
     - umap-learn>=0.5.3
