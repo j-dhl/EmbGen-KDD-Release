@@ -229,7 +229,7 @@ def _http_error(url: str, code: int, body: bytes = b"", headers=None):
 
 
 class HttpRetryTest(unittest.TestCase):
-    def _run(self, failures, *, max_attempts=4, headers=None, body=b""):
+    def _run(self, failures, *, max_attempts=4, headers=None, body=b"", max_delay=1.0):
         """Call _request with the first len(failures) statuses failing."""
         state = {"calls": 0}
         slept: list[float] = []
@@ -241,7 +241,8 @@ class HttpRetryTest(unittest.TestCase):
                                   body, headers)
             return _response({"ok": True})
 
-        gh = mp.GitHub(None, max_attempts=max_attempts, base_delay=0.01, max_delay=1.0)
+        gh = mp.GitHub(None, max_attempts=max_attempts, base_delay=0.01,
+                       max_delay=max_delay)
         with mock.patch.object(mp.urllib.request, "urlopen", fake_urlopen), \
                 mock.patch.object(mp.time, "sleep", slept.append):
             return gh._request("/x"), state["calls"], slept
@@ -262,11 +263,47 @@ class HttpRetryTest(unittest.TestCase):
 
     def test_retry_after_header_is_honoured(self):
         headers = email.message.Message()
-        headers["Retry-After"] = "2"
+        headers["Retry-After"] = "0.5"
         result, calls, slept = self._run([503], headers=headers)
         self.assertEqual(result, {"ok": True})
         self.assertEqual(calls, 2)
-        self.assertEqual(slept, [1.0], "Retry-After is capped by max_delay")
+        self.assertEqual(slept, [0.5], "wait exactly what the server asked for")
+
+    def test_retry_after_beyond_patience_fails_fast(self):
+        headers = email.message.Message()
+        headers["Retry-After"] = "120"
+        slept: list[float] = []
+
+        def fake_urlopen(req, timeout=60):
+            raise _http_error(req.full_url, 503, b"unavailable", headers)
+
+        gh = mp.GitHub(None, max_attempts=4, base_delay=0.01, max_delay=1.0)
+        with mock.patch.object(mp.urllib.request, "urlopen", fake_urlopen), \
+                mock.patch.object(mp.time, "sleep", slept.append):
+            with self.assertRaises(mp.ParityError):
+                gh._request("/x")
+        self.assertEqual(slept, [], "a 120s pause cannot be waited out under a 1s cap")
+
+    def test_quota_reset_beyond_patience_fails_fast(self):
+        import time as _time
+        headers = email.message.Message()
+        headers["X-RateLimit-Remaining"] = "0"
+        headers["X-RateLimit-Reset"] = str(int(_time.time()) + 1800)
+        slept: list[float] = []
+        calls = {"n": 0}
+
+        def fake_urlopen(req, timeout=60):
+            calls["n"] += 1
+            raise _http_error(req.full_url, 403, b"API rate limit exceeded", headers)
+
+        gh = mp.GitHub(None, max_attempts=4, base_delay=0.01, max_delay=8.0)
+        with mock.patch.object(mp.urllib.request, "urlopen", fake_urlopen), \
+                mock.patch.object(mp.time, "sleep", slept.append):
+            with self.assertRaises(mp.ParityError) as ctx:
+                gh._request("/x")
+        self.assertEqual(calls["n"], 1, "one attempt, no futile retries")
+        self.assertEqual(slept, [])
+        self.assertIn("rate limit", str(ctx.exception))
 
     def test_rate_limited_403_is_retried(self):
         result, calls, _ = self._run([403], body=b"API rate limit exceeded")

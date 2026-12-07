@@ -1,5 +1,5 @@
 {
-  "_comment": "Example relocation map for j-dhl/virtual-environments vs daynis-olman/virtual-environments. One map applies to one upstream/mirror pair. 'mirror' lists the parts of a relocated file in reassembly order; supported encodings are base64, base64+gzip and raw. 'mirror_only' lists paths that exist only in the mirror.",
+  "_comment": "Relocation map for j-dhl/virtual-environments vs daynis-olman/virtual-environments. One map applies to one upstream/mirror pair. 'mirror' lists the parts of a relocated file in reassembly order; supported encodings are base64, base64+gzip and raw. 'mirror_only' lists paths that exist only in the mirror.",
   "relocations": [
     {
       "upstream": "docs/resources/askOnError.png",

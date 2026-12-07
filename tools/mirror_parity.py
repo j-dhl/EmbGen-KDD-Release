@@ -18,7 +18,7 @@ Usage:
     python tools/mirror_parity.py \
         --upstream daynis-olman/virtual-environments@main \
         --mirror j-dhl/virtual-environments@main \
-        --relocations tools/relocations.example.json
+        --relocations tools/relocations.virtual-environments.json
 
 Exit codes:
     0  parity
@@ -94,24 +94,33 @@ class GitHub:
         self.base_delay = base_delay
         self.max_delay = max_delay
 
-    def _retry_delay(self, exc: Exception | None, attempt: int) -> float:
-        """Honour Retry-After / X-RateLimit-Reset, else exponential backoff."""
+    def _retry_delay(self, exc: Exception | None, attempt: int) -> float | None:
+        """Seconds to wait before retrying, or None when retrying is futile.
+
+        None means the server asked for a longer pause than max_delay (a
+        rate-limit reset minutes away, for example). Sleeping less than that
+        cannot succeed, so the caller should fail immediately with the real
+        status rather than burn attempts and wall-clock time.
+        """
         headers = getattr(exc, "headers", None) if exc is not None else None
         if headers is not None:
+            wanted: float | None = None
             retry_after = headers.get("Retry-After")
             if retry_after:
                 try:
-                    return min(float(retry_after), self.max_delay)
+                    wanted = float(retry_after)
                 except (TypeError, ValueError):
-                    pass
-            reset = headers.get("X-RateLimit-Reset")
-            if reset:
-                try:
-                    wait = float(reset) - time.time()
-                    if wait > 0:
-                        return min(wait, self.max_delay)
-                except (TypeError, ValueError):
-                    pass
+                    wanted = None
+            if wanted is None:
+                reset = headers.get("X-RateLimit-Reset")
+                if reset:
+                    try:
+                        remaining = float(reset) - time.time()
+                        wanted = remaining if remaining > 0 else None
+                    except (TypeError, ValueError):
+                        wanted = None
+            if wanted is not None:
+                return wanted if wanted <= self.max_delay else None
         return min(self.base_delay * (2 ** (attempt - 1)), self.max_delay)
 
     def _request(self, path: str) -> dict:
@@ -132,8 +141,10 @@ class GitHub:
                 rate_limited = exc.code == 403 and "rate limit" in detail.lower()
                 retryable = exc.code in RETRYABLE_STATUS or rate_limited
                 if retryable and attempt < self.max_attempts:
-                    time.sleep(self._retry_delay(exc, attempt))
-                    continue
+                    delay = self._retry_delay(exc, attempt)
+                    if delay is not None:
+                        time.sleep(delay)
+                        continue
                 if exc.code == 401:
                     raise ParityError(
                         f"HTTP 401 for {url}: bad credentials; the token is invalid, "
@@ -153,8 +164,10 @@ class GitHub:
                 raise ParityError(f"HTTP {exc.code} for {url}: {detail}") from exc
             except (urllib.error.URLError, TimeoutError) as exc:
                 if attempt < self.max_attempts:
-                    time.sleep(self._retry_delay(None, attempt))
-                    continue
+                    delay = self._retry_delay(None, attempt)
+                    if delay is not None:
+                        time.sleep(delay)
+                        continue
                 reason = getattr(exc, "reason", exc)
                 raise ParityError(f"cannot reach {url}: {reason}") from exc
 

@@ -1,0 +1,35 @@
+{
+  "_comment": "Every mirror leg in one place. Refs are explicit and pinned: the four main-branch upstreams are @main, security-checker is @master, and symfony-docker-compose is @master because that repository's only branch and default branch is master (using @main there returns 404). Each mirror is @main. Relocation paths resolve relative to this file, and every one of the five maps follows the relocations.<repo>.json pattern.",
+  "legs": [
+    {
+      "name": "daynis_h264_media_stream",
+      "upstream": "daynis-olman/daynis_h264_media_stream@main",
+      "mirror": "j-dhl/daynis_h264_media_stream@main",
+      "relocations": "relocations.daynis_h264_media_stream.json"
+    },
+    {
+      "name": "mobileapp-beta",
+      "upstream": "daynis-olman/mobileapp-beta@main",
+      "mirror": "j-dhl/mobileapp-beta@main",
+      "relocations": "relocations.mobileapp-beta.json"
+    },
+    {
+      "name": "security-checker",
+      "upstream": "daynis-olman/security-checker@master",
+      "mirror": "j-dhl/security-checker@main",
+      "relocations": "relocations.security-checker.json"
+    },
+    {
+      "name": "symfony-docker-compose",
+      "upstream": "daynis-olman/symfony-docker-compose@master",
+      "mirror": "j-dhl/symfony-docker-compose@main",
+      "relocations": "relocations.symfony-docker-compose.json"
+    },
+    {
+      "name": "virtual-environments",
+      "upstream": "daynis-olman/virtual-environments@main",
+      "mirror": "j-dhl/virtual-environments@main",
+      "relocations": "relocations.virtual-environments.json"
+    }
+  ]
+}
