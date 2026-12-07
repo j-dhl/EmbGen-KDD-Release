@@ -454,14 +454,38 @@ def describe(finding: dict) -> str:
     return f"{label} {finding['path']}"
 
 
+# Fields that make up a recorded verification. 'checked_at' is deliberately
+# absent: it says when the state was seen, not what was seen, so re-checking
+# an unchanged leg must not rewrite the file just to move the timestamp.
+LEDGER_STATE_SIDES = ("repo", "ref", "commit", "tree")
+
+
+def ledger_state(entry: dict | None) -> tuple:
+    """Reduce an entry to the state it records, or () when unusable."""
+    if not isinstance(entry, dict):
+        return ()
+    sides = []
+    for side in ("upstream", "mirror"):
+        value = entry.get(side)
+        sides.append(tuple(value.get(field) for field in LEDGER_STATE_SIDES)
+                     if isinstance(value, dict) else ())
+    return (entry.get("result"), entry.get("relocations"),
+            entry.get("expected_tree"), *sides)
+
+
 def write_ledger(path: str, key: str, up_repo: str, up_info: dict,
-                 mir_repo: str, mir_info: dict, relocation_count: int) -> None:
+                 mir_repo: str, mir_info: dict, relocation_count: int) -> bool:
     """Record the state a passing leg was verified at.
 
     Only a parity result calls this, so a failing leg leaves the last good
     anchor in place. That is what lets a later run tell staleness (upstream
     moved, mirror did not) apart from real drift (the mirror moved under a
     fixed upstream).
+
+    Returns whether the file was written. An entry whose state (commits, refs,
+    trees, relocation count, expected tree) is already what was just verified
+    is left byte-for-byte alone, so a routine run does not churn the tracked
+    ledger or refresh 'checked_at' without cause.
     """
     from datetime import datetime, timezone
 
@@ -491,12 +515,17 @@ def write_ledger(path: str, key: str, up_repo: str, up_info: dict,
     except json.JSONDecodeError:
         pass  # a corrupt ledger is replaced rather than blocking the record
 
-    data.setdefault("legs", {})[key] = entry
+    legs = data.setdefault("legs", {})
+    if ledger_state(legs.get(key)) == ledger_state(entry):
+        return False
+
+    legs[key] = entry
     tmp = f"{path}.tmp"
     with open(tmp, "w", encoding="utf-8") as handle:
         json.dump(data, handle, indent=2, sort_keys=True)
         handle.write("\n")
     os.replace(tmp, path)
+    return True
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -527,7 +556,8 @@ def main(argv: list[str] | None = None) -> int:
                         help=f"API base URL (default: {DEFAULT_API})")
     parser.add_argument("--ledger",
                         help="record the verified state in this ledger file "
-                             "when the leg passes")
+                             "when the leg passes and that state differs "
+                             "from what is already recorded")
     parser.add_argument("--ledger-key",
                         help="key to store under in the ledger "
                              "(default: the mirror repository name)")

@@ -170,13 +170,21 @@ class LedgerWriteTest(unittest.TestCase):
         self.path = os.path.join(self.tmp.name, "ledger.json")
 
     def _write(self, key: str = "thing", upstream: str = "a" * 40,
-               mirror: str = "c" * 40, relocations: int = 2) -> None:
-        mp.write_ledger(
+               mirror: str = "c" * 40, relocations: int = 2) -> bool:
+        return mp.write_ledger(
             self.path, key, "daynis-olman/thing",
             {"ref": "main", "commit": upstream, "tree": "b" * 40},
             "j-dhl/thing",
             {"ref": "main", "commit": mirror, "tree": "d" * 40},
             relocations)
+
+    def _body(self) -> str:
+        with open(self.path, "r", encoding="utf-8") as handle:
+            return handle.read()
+
+    def _age(self, seconds: float = 946684800.0) -> None:
+        """Pin the mtime to a fixed past value so a rewrite cannot hide."""
+        os.utime(self.path, (seconds, seconds))
 
     def _read(self) -> dict:
         with open(self.path, "r", encoding="utf-8") as handle:
@@ -207,6 +215,56 @@ class LedgerWriteTest(unittest.TestCase):
         legs = self._read()["legs"]
         self.assertEqual(legs["one"]["mirror"]["commit"], "f" * 40)
         self.assertEqual(legs["one"]["expected_tree"], "d" * 40)
+
+    def test_unchanged_state_leaves_the_file_untouched(self):
+        self.assertTrue(self._write(), "the first record must be written")
+        body = self._body()
+        self._age()
+
+        self.assertFalse(self._write(), "re-verifying the same state must not write")
+
+        self.assertEqual(self._body(), body, "the ledger must stay byte-identical")
+        self.assertEqual(os.stat(self.path).st_mtime, 946684800.0,
+                         "an unchanged entry must not even be rewritten in place")
+
+    def test_checked_at_survives_an_unchanged_recheck(self):
+        self._write()
+        before = self._read()["legs"]["thing"]["checked_at"]
+        self._write()
+        self.assertEqual(self._read()["legs"]["thing"]["checked_at"], before)
+
+    def test_upstream_advance_rewrites(self):
+        self._write()
+        self.assertTrue(self._write(upstream="e" * 40))
+        record = self._read()["legs"]["thing"]
+        self.assertEqual(record["upstream"]["commit"], "e" * 40)
+        self.assertEqual(record["mirror"]["commit"], "c" * 40)
+
+    def test_mirror_advance_rewrites(self):
+        self._write()
+        self.assertTrue(self._write(mirror="f" * 40))
+        self.assertEqual(self._read()["legs"]["thing"]["mirror"]["commit"], "f" * 40)
+
+    def test_relocation_count_change_rewrites(self):
+        self._write(relocations=2)
+        self.assertTrue(self._write(relocations=3))
+        self.assertEqual(self._read()["legs"]["thing"]["relocations"], 3)
+
+    def test_ref_change_rewrites(self):
+        self._write()
+        data = self._read()
+        data["legs"]["thing"]["upstream"]["ref"] = "master"
+        with open(self.path, "w", encoding="utf-8") as handle:
+            json.dump(data, handle)
+
+        self.assertTrue(self._write(), "a different ref is a different state")
+        self.assertEqual(self._read()["legs"]["thing"]["upstream"]["ref"], "main")
+
+    def test_entry_without_state_fields_is_replaced(self):
+        with open(self.path, "w", encoding="utf-8") as handle:
+            json.dump({"legs": {"thing": {"checked_at": "2026-12-07"}}}, handle)
+        self.assertTrue(self._write(), "an unusable entry cannot count as unchanged")
+        self.assertEqual(self._read()["legs"]["thing"]["upstream"]["commit"], "a" * 40)
 
     def test_corrupt_ledger_is_replaced_not_fatal(self):
         with open(self.path, "w", encoding="utf-8") as handle:

@@ -9,8 +9,8 @@ run would produce: 0 parity, 1 drift, 2 error.
 Each leg is also checked against tools/mirror_ledger.json, the state it was
 last verified at. That turns "everything changed" into an answer: if upstream
 moved but the mirror did not, the differences are staleness rather than a
-broken mirror. A passing leg rewrites its own ledger entry; a failing one
-leaves the last good anchor alone.
+broken mirror. A passing leg rewrites its own ledger entry only when the
+state it records changed; a failing leg leaves the last good anchor alone.
 
 Usage:
     export GITHUB_TOKEN=...        # read access to the private mirrors
