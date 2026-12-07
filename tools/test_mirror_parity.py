@@ -224,8 +224,13 @@ class BackendSurfaceTest(unittest.TestCase):
         fake.assert_called_once_with(gh, "owner/repo", "main")
 
 
-def _response(payload: dict):
+def _response(payload: dict, headers=None):
     class _Resp:
+        def __init__(self):
+            # A real HTTPResponse always carries headers; the client reads
+            # x-ratelimit-* from them, so the double must provide them too.
+            self.headers = headers or email.message.Message()
+
         def __enter__(self):
             return self
 
@@ -769,11 +774,17 @@ class GitCloneBackendTest(unittest.TestCase):
                 pass
 
         class FakeApi:
+            quota = {"limit": None, "remaining": None, "reset": None}
+            stats = {"charged": 0}
+
             def __init__(self, *args, **kwargs):
                 pass
 
             def entries(self, repo, ref):
                 return info, entries
+
+            def flush_cache(self):
+                pass
 
         err = io.StringIO()
         with mock.patch.object(mp, "GitClone", BrokenClone), \

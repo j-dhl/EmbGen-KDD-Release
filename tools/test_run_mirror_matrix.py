@@ -229,6 +229,29 @@ class RunnerEndToEndTest(unittest.TestCase):
         self.assertEqual(argv[argv.index("--allow-ref") + 1], "refs/tags/*",
                          "a leg's known ref differences must reach the checker")
 
+    def test_cache_path_reaches_every_leg_and_can_be_switched_off(self):
+        self._run()
+        with open(self.argv_log, "r", encoding="utf-8") as handle:
+            argv = json.load(handle)
+        self.assertEqual(argv[argv.index("--cache") + 1], rr.DEFAULT_CACHE,
+                         "legs share one cache so a repeat pass can revalidate")
+
+        self._run("--no-cache")
+        with open(self.argv_log, "r", encoding="utf-8") as handle:
+            argv = json.load(handle)
+        self.assertNotIn("--cache", argv)
+
+    def test_quota_line_from_a_leg_is_surfaced(self):
+        self._write_stub("backend   api\nupstream  daynis-olman/thing@main  "
+                         "commit=aaaaaaaa tree=bbbbbbbb entries=4\n"
+                         "mirror    j-dhl/thing@main  commit=cccccccc tree=dddddddd "
+                         "entries=5\n"
+                         "quota     budget 12/60  resets 04:00:00Z (in 12m)  48 charged\n"
+                         "\nRESULT: PARITY (no content or mode differences)\n")
+        output = self._run("--backend", "api")
+        self.assertIn("quota: budget 12/60", output,
+                      "the spent budget must be visible in the matrix output")
+
     def test_backend_is_reported_for_each_leg(self):
         output = self._run()
         self.assertIn("backend=git", output)

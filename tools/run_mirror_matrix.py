@@ -24,6 +24,11 @@ branch that exists only on the mirror is a finding instead of an invisible
 difference. A leg's matrix entry can list allow_refs globs for refs that are
 expected to differ.
 
+A leg read through the API reports the rate limit it saw (quota:), and every
+leg shares one HTTP cache (--cache) that revalidates with If-None-Match. Under
+a token an unchanged response comes back as a free 304; anonymously a 304 still
+spends budget, which the line says plainly instead of implying otherwise.
+
 The tracked ledger says when each leg's state last changed. When it was last
 confirmed is a different fact and lives in an untracked side file (--seen),
 written on every passing leg, so repeated runs can print a precise "last
@@ -57,10 +62,12 @@ CHECKER = os.path.join(HERE, "mirror_parity.py")
 DEFAULT_MATRIX = os.path.join(HERE, "mirror_matrix.json")
 DEFAULT_LEDGER = os.path.join(HERE, "mirror_ledger.json")
 DEFAULT_SEEN = os.path.join(HERE, ".mirror_ledger_seen.json")
+DEFAULT_CACHE = os.path.join(HERE, ".mirror_api_cache.json")
 STATUS = {0: "PARITY", 1: "MISMATCH", 2: "ERROR"}
 COMMIT_RE = re.compile(r"^(upstream|mirror)\s+\S+\s+commit=([0-9a-f]{8})\b",
                        re.MULTILINE)
 BACKEND_RE = re.compile(r"^backend\s+(\w+)", re.MULTILINE)
+QUOTA_RE = re.compile(r"^quota\s+(.+)$", re.MULTILINE)
 
 
 class MatrixError(Exception):
@@ -120,6 +127,12 @@ def backend_of(text: str) -> str | None:
     return match.group(1) if match else None
 
 
+def quota_of(text: str) -> str | None:
+    """Return the rate-limit line a leg reported, or None for a git leg."""
+    match = QUOTA_RE.search(text)
+    return match.group(1).strip() if match else None
+
+
 def as_of(recorded: dict, last_seen: str | None) -> str:
     """The moment the recorded state appeared, plus when it was last confirmed.
 
@@ -159,10 +172,13 @@ def ledger_note(recorded: dict | None, upstream_prefix: str | None,
 
 
 def build_command(leg: dict, ledger: str | None, backend: str = "auto",
-                  seen: str | None = None, refs: str = "mirror") -> list[str]:
+                  seen: str | None = None, refs: str = "mirror",
+                  cache: str | None = None) -> list[str]:
     cmd = [sys.executable, CHECKER,
            "--upstream", leg["upstream"], "--mirror", leg["mirror"],
            "--backend", backend, "--refs", refs]
+    if cache:
+        cmd += ["--cache", cache]
     if leg.get("relocations"):
         cmd += ["--relocations", leg["relocations"]]
     for glob in leg.get("allow_extra", []):
@@ -222,6 +238,12 @@ def main(argv: list[str] | None = None) -> int:
                         help="compare branch and tag names too: 'mirror' fails "
                              "on refs only the mirror has, 'strict' also fails "
                              "on upstream refs the mirror lacks (default: mirror)")
+    parser.add_argument("--cache", default=DEFAULT_CACHE,
+                        help="HTTP cache every leg revalidates with If-None-Match "
+                             "(default: tools/.mirror_api_cache.json)")
+    parser.add_argument("--no-cache", action="store_true",
+                        help="read everything afresh; no If-None-Match, no cache "
+                             "file written")
     args = parser.parse_args(argv)
 
     ledger_path = None if args.no_ledger else args.ledger
@@ -245,13 +267,15 @@ def main(argv: list[str] | None = None) -> int:
     results: list[dict] = []
     for leg in legs:
         completed = subprocess.run(build_command(leg, ledger_path, args.backend,
-                                                 seen_path, args.refs),
+                                                 seen_path, args.refs,
+                                                 None if args.no_cache else args.cache),
                                    capture_output=True, text=True)
         result = {
             "name": leg["name"],
             "exit": completed.returncode,
             "status": STATUS.get(completed.returncode, "ERROR"),
             "backend": backend_of(completed.stdout),
+            "quota": quota_of(completed.stdout),
             "summary": last_meaningful_line(completed.stdout),
             "stderr": completed.stderr.strip(),
         }
@@ -275,6 +299,8 @@ def main(argv: list[str] | None = None) -> int:
                 print()
             print(f"{leg['name']:<32} exit={result['exit']}  {result['status']}"
                   f"  backend={result['backend'] or '?'}  {result['summary']}")
+            if result["quota"]:
+                print(f"{'':<32} quota: {result['quota']}")
             if note:
                 print(f"{'':<32} ledger: {note}")
             if completed.returncode == 2 and completed.stderr.strip():

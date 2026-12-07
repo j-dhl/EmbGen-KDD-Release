@@ -32,6 +32,18 @@ The git backend clones each repository anonymously and lists it with
 public repositories. --backend auto (the default) tries git first and falls
 back to the REST API, which is what private mirrors need.
 
+Because the anonymous REST budget is 60 requests per hour and one pass over
+five repositories spends almost all of it, the API path reports the primary
+rate limit it observed:
+
+    quota     budget 12/60  resets 04:00:00Z (in 12m)  48 charged
+
+--cache PATH revalidates responses with If-None-Match instead of downloading
+them again. GitHub does not charge for a 304 only when the request carried an
+Authorization header, so the cache makes repeat passes nearly free under a
+token and merely saves bandwidth without one; the 'charged not-modified'
+count reports exactly that difference rather than assuming it away.
+
 Exit codes:
     0  parity
     1  differences found
@@ -89,6 +101,12 @@ import urllib.request
 DEFAULT_API = "https://api.github.com"
 # Statuses worth retrying: transient server errors and throttling.
 RETRYABLE_STATUS = {429, 500, 502, 503, 504}
+# Bumped when the on-disk cache layout changes, so an old file is ignored
+# rather than misread.
+CACHE_VERSION = 1
+# A tree response for a large repository is a few hundred kilobytes; keep the
+# cache bounded by dropping the least recently written entries.
+CACHE_MAX_ENTRIES = 500
 
 
 class ParityError(Exception):
@@ -100,15 +118,196 @@ class ParityError(Exception):
 # --------------------------------------------------------------------------- #
 
 
+def _load_cache(path: str | None) -> dict:
+    """Return {'entries': {...}, 'quota': {...}} from path, or empty defaults."""
+    empty = {"entries": {}, "quota": {}}
+    if not path:
+        return empty
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            loaded = json.load(handle)
+    except (OSError, json.JSONDecodeError):
+        return empty
+    if not isinstance(loaded, dict) or loaded.get("version") != CACHE_VERSION:
+        return empty
+    entries = loaded.get("entries")
+    quota = loaded.get("quota")
+    return {"entries": entries if isinstance(entries, dict) else {},
+            "quota": quota if isinstance(quota, dict) else {}}
+
+
+def _human_gap(when: int | None) -> str:
+    """'in 12m04s' for a UTC epoch second, '' when unknown."""
+    if not when:
+        return ""
+    seconds = max(0, int(when - time.time()))
+    if seconds < 90:
+        return f"in {seconds}s"
+    return f"in {seconds // 60}m{seconds % 60:02d}s"
+
+
+def anonymous_304_note(api: dict | None, token: str | None) -> str | None:
+    """Warn when revalidations were charged for want of an Authorization header.
+
+    GitHub makes a 304 free only when the request was authenticated, so with no
+    token the cache saves bandwidth and nothing else. Saying so is the point:
+    the same pass costs nothing to repeat once a token is present.
+    """
+    if not api or token:
+        return None
+    spent = (api.get("stats") or {}).get("charged_not_modified") or 0
+    if not spent:
+        return None
+    return (f"note: {spent} revalidated response(s) were charged because no token "
+            f"was sent; the same 304s are free with GITHUB_TOKEN")
+
+
+def quota_line(api: dict) -> str | None:
+    """Describe an observed rate-limit budget, or None when never reported."""
+    quota = api.get("quota") or {}
+    stats = api.get("stats") or {}
+    remaining = quota.get("remaining")
+    if remaining is None:
+        return None
+    parts = [f"budget {remaining}/{quota['limit']}" if quota.get("limit")
+             else f"budget {remaining} left"]
+    reset = quota.get("reset")
+    if reset:
+        clock = datetime.fromtimestamp(reset, timezone.utc).strftime("%H:%M:%SZ")
+        parts.append(f"resets {clock} ({_human_gap(reset)})")
+    if stats.get("charged"):
+        parts.append(f"{stats['charged']} charged")
+    if stats.get("not_modified"):
+        parts.append(f"{stats['not_modified']} not-modified")
+    if stats.get("charged_not_modified"):
+        parts.append(f"{stats['charged_not_modified']} of those 304s charged "
+                     f"(anon budget)")
+    return "  ".join(parts)
+
+
 class GitHub:
     def __init__(self, token: str | None, api_url: str = DEFAULT_API,
                  max_attempts: int = 4, base_delay: float = 0.5,
-                 max_delay: float = 8.0):
+                 max_delay: float = 8.0, cache_path: str | None = None):
         self.token = token
         self.api_url = api_url.rstrip("/")
         self.max_attempts = max(1, max_attempts)
         self.base_delay = base_delay
         self.max_delay = max_delay
+        self.cache_path = cache_path
+        loaded = _load_cache(cache_path)
+        self._cache = loaded["entries"]
+        self._cache_dirty = False
+        # One read per URL per process: a pass asks for the same tree twice
+        # only when the two sides share a tree, and that should cost nothing.
+        self._memo: dict[str, dict] = {}
+        self.quota: dict[str, int | None] = {"limit": None, "remaining": None,
+                                            "reset": None}
+        saved = loaded["quota"]
+        # Carry the last observed budget across runs while its window is still
+        # open. Without it every pass would have no baseline and report
+        # "0 charged" however much it spent; a window that already reset in the
+        # past is dropped, because the budget was refilled since.
+        if (isinstance(saved.get("remaining"), int)
+                and (saved.get("reset") or 0) > time.time()):
+            self.quota["limit"] = saved.get("limit")
+            self.quota["remaining"] = saved["remaining"]
+            self.quota["reset"] = saved.get("reset")
+        self._saved_quota = dict(self.quota)
+        self.stats: dict[str, int] = {"requests": 0, "not_modified": 0,
+                                      "charged": 0, "charged_not_modified": 0,
+                                      "memo": 0}
+
+    def _budget_hint(self, headers) -> str:
+        """Explain an exhausted primary limit, including when it comes back."""
+        reset: int | None = None
+        if headers is not None:
+            try:
+                reset = int(headers.get("X-RateLimit-Reset") or 0) or None
+            except (TypeError, ValueError):
+                reset = None
+        when = ""
+        if reset:
+            clock = datetime.fromtimestamp(reset, timezone.utc).strftime("%H:%M:%SZ")
+            when = f", resets at {clock} ({_human_gap(reset)})"
+        if self.token:
+            return (f"API rate limit exhausted: the authenticated budget of 5,000 "
+                    f"per hour is spent{when}")
+        return (f"API rate limit exhausted: the unauthenticated budget is 60 per "
+                f"hour per IP and it is spent{when}; set GITHUB_TOKEN for 5,000 "
+                f"per hour, or use --backend git, which spends no quota")
+
+    def _record_quota(self, headers, status: int) -> None:
+        """Track the primary rate limit from one response.
+
+        'charged' is the drop in x-ratelimit-remaining between two responses,
+        which is the only honest way to know what a pass cost: an
+        unauthenticated 304 still decrements it, so a 304 that spends budget is
+        counted separately instead of being assumed free.
+        """
+        if headers is None:
+            return
+
+        def number(name: str) -> int | None:
+            value = headers.get(name)
+            try:
+                return int(value) if value is not None else None
+            except (TypeError, ValueError):
+                return None
+
+        limit, remaining, reset = (number("X-RateLimit-Limit"),
+                                   number("X-RateLimit-Remaining"),
+                                   number("X-RateLimit-Reset"))
+        if limit is not None:
+            self.quota["limit"] = limit
+        if reset is not None:
+            self.quota["reset"] = reset
+        if remaining is None:
+            return
+        previous = self.quota["remaining"]
+        self.quota["remaining"] = remaining
+        if previous is not None and previous > remaining:
+            spent = previous - remaining
+            self.stats["charged"] += spent
+            if status == 304 and not self.token:
+                self.stats["charged_not_modified"] += spent
+
+    def _cache_key(self, path: str) -> str:
+        """Cache key for a request path.
+
+        An ETag belongs to one authorization context, so a body fetched with a
+        token is never revalidated anonymously: GitHub would answer 404 for a
+        private resource rather than 304, and the cached body would look like a
+        fresh read.
+        """
+        return f"{self.api_url}|{'auth' if self.token else 'anon'}|{path}"
+
+    def _remember(self, key: str, etag: str | None, body) -> None:
+        if not self.cache_path or not etag:
+            return
+        self._cache[key] = {"etag": etag, "body": body, "at": _now_iso()}
+        self._cache_dirty = True
+        if len(self._cache) > CACHE_MAX_ENTRIES:
+            oldest = sorted(self._cache, key=lambda k: str(self._cache[k].get("at", "")))
+            for stale in oldest[:len(self._cache) - CACHE_MAX_ENTRIES]:
+                self._cache.pop(stale, None)
+
+    def flush_cache(self) -> None:
+        """Write the cache if anything was learned, and only then."""
+        if not self.cache_path:
+            return
+        if not self._cache_dirty and self.quota == self._saved_quota:
+            return
+        try:
+            _save_json(self.cache_path, {"version": CACHE_VERSION,
+                                         "entries": self._cache,
+                                         "quota": self.quota})
+        except OSError as exc:
+            print(f"warning: cannot write cache {self.cache_path}: {exc}",
+                  file=sys.stderr)
+        else:
+            self._cache_dirty = False
+            self._saved_quota = dict(self.quota)
 
     def _retry_delay(self, exc: Exception | None, attempt: int) -> float | None:
         """Seconds to wait before retrying, or None when retrying is futile.
@@ -140,19 +339,46 @@ class GitHub:
         return min(self.base_delay * (2 ** (attempt - 1)), self.max_delay)
 
     def _request(self, path: str) -> dict:
+        cached = self._memo.get(path)
+        if cached is not None:
+            self.stats["memo"] += 1
+            return cached
+        body = self._fetch(path)
+        self._memo[path] = body
+        return body
+
+    def _fetch(self, path: str) -> dict:
         url = f"{self.api_url}{path}"
+        key = self._cache_key(path)
+        entry = self._cache.get(key)
+        etag = entry.get("etag") if isinstance(entry, dict) else None
         attempt = 0
         while True:
             attempt += 1
+            self.stats["requests"] += 1
             req = urllib.request.Request(url)
             req.add_header("Accept", "application/vnd.github+json")
             req.add_header("User-Agent", "mirror-parity")
             if self.token:
                 req.add_header("Authorization", f"Bearer {self.token}")
+            if etag:
+                req.add_header("If-None-Match", etag)
             try:
                 with urllib.request.urlopen(req, timeout=60) as resp:
-                    return json.loads(resp.read().decode("utf-8"))
+                    payload = json.loads(resp.read().decode("utf-8"))
+                    self._record_quota(resp.headers, 200)
+                    self._remember(key, resp.headers.get("ETag"), payload)
+                    return payload
             except urllib.error.HTTPError as exc:
+                if exc.code == 304:
+                    # Not retryable: the body is either cached or unknown.
+                    self._record_quota(exc.headers, 304)
+                    if isinstance(entry, dict) and "body" in entry:
+                        self.stats["not_modified"] += 1
+                        return entry["body"]
+                    raise ParityError(
+                        f"HTTP 304 for {url} but nothing is cached for it; "
+                        f"delete {self.cache_path} and retry") from exc
                 detail = exc.read().decode("utf-8", "replace")[:300]
                 rate_limited = exc.code == 403 and "rate limit" in detail.lower()
                 retryable = exc.code in RETRYABLE_STATUS or rate_limited
@@ -166,8 +392,10 @@ class GitHub:
                         f"HTTP 401 for {url}: bad credentials; the token is invalid, "
                         f"expired or has no access: {detail}") from exc
                 if exc.code == 403:
-                    hint = " (rate limited: set GITHUB_TOKEN)" if rate_limited else ""
-                    raise ParityError(f"HTTP 403 for {url}{hint}: {detail}") from exc
+                    if rate_limited:
+                        raise ParityError(f"HTTP 403 for {url}: "
+                                          f"{self._budget_hint(exc.headers)}") from exc
+                    raise ParityError(f"HTTP 403 for {url}: {detail}") from exc
                 if exc.code == 404:
                     if self.token:
                         hint = ("repository, ref or path not found (a token is set, so "
@@ -740,7 +968,8 @@ def make_source(backend: str, args: argparse.Namespace, token: str):
     if backend == "git":
         return GitClone(args.git_url_base, timeout=args.clone_timeout)
     return GitHub(token or None, args.api_url,
-                  max_attempts=args.max_attempts, base_delay=args.retry_delay)
+                  max_attempts=args.max_attempts, base_delay=args.retry_delay,
+                  cache_path=getattr(args, "cache", None))
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -769,6 +998,10 @@ def main(argv: list[str] | None = None) -> int:
                              "(default: 0.5)")
     parser.add_argument("--api-url", default=DEFAULT_API,
                         help=f"API base URL (default: {DEFAULT_API})")
+    parser.add_argument("--cache", metavar="PATH",
+                        help="revalidate responses from this cache file with "
+                             "If-None-Match instead of downloading them again; "
+                             "a 304 is free only when a token was sent")
     parser.add_argument("--backend", choices=("auto", "api", "git"), default="auto",
                         help="how to read the repositories: 'git' clones them "
                              "anonymously and spends no API quota, 'api' uses "
@@ -804,6 +1037,7 @@ def main(argv: list[str] | None = None) -> int:
 
     source = None
     ref_counts: dict[str, int] | None = None
+    api_stats: dict | None = None
     try:
         token = os.environ.get(args.token_env, "") or os.environ.get("GH_TOKEN", "")
         up_repo, up_ref = parse_target(args.upstream)
@@ -850,6 +1084,13 @@ def main(argv: list[str] | None = None) -> int:
     finally:
         if isinstance(source, GitClone):
             source.close()
+        elif isinstance(source, GitHub):
+            source.flush_cache()
+            api_stats = {"quota": dict(source.quota), "stats": dict(source.stats)}
+
+    advice = anonymous_304_note(api_stats, token)
+    if advice:
+        print(advice, file=sys.stderr)
 
     summary: dict[str, int] = {}
     for finding in findings:
@@ -874,6 +1115,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.as_json:
         print(json.dumps({
             "backend": backend,
+            "quota": api_stats,
+            "advice": advice,
             "refs": ref_counts,
             "upstream": up_info,
             "mirror": mir_info,
@@ -895,6 +1138,9 @@ def main(argv: list[str] | None = None) -> int:
             print("note      tree listing was truncated by the API; "
                   "walked directory by directory instead")
         print(f"relocations {len(relocations['relocations'])}")
+        budget = quota_line(api_stats or {})
+        if budget:
+            print(f"quota     {budget}")
         if ref_counts:
             print(f"refs      upstream={ref_counts['upstream']} "
                   f"mirror={ref_counts['mirror']}  "
