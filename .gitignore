@@ -6,3 +6,6 @@ __pycache__/
 # Last-seen record of parity runs: regenerated, and a fact about runs, not repos
 .mirror_ledger_seen.json
 .mirror_api_cache.json
+
+# Local virtualenv: rebuilt from environment.yml, never committed
+.venv/
