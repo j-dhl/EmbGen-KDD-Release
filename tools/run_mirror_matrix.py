@@ -6,11 +6,18 @@ once per leg as a child process, and prints one line per leg plus a summary.
 Running each leg as its own process keeps the exit codes exactly what a manual
 run would produce: 0 parity, 1 drift, 2 error.
 
+Each leg is also checked against tools/mirror_ledger.json, the state it was
+last verified at. That turns "everything changed" into an answer: if upstream
+moved but the mirror did not, the differences are staleness rather than a
+broken mirror. A passing leg rewrites its own ledger entry; a failing one
+leaves the last good anchor alone.
+
 Usage:
     export GITHUB_TOKEN=...        # read access to the private mirrors
     python tools/run_mirror_matrix.py
     python tools/run_mirror_matrix.py --only virtual-environments
     python tools/run_mirror_matrix.py --json
+    python tools/run_mirror_matrix.py --no-ledger   # do not read or write it
 
 Exit codes: 0 every leg clean, 1 at least one leg drifted, 2 at least one leg
 errored (an error outranks drift, because it means a leg was not measured).
@@ -21,13 +28,17 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CHECKER = os.path.join(HERE, "mirror_parity.py")
 DEFAULT_MATRIX = os.path.join(HERE, "mirror_matrix.json")
+DEFAULT_LEDGER = os.path.join(HERE, "mirror_ledger.json")
 STATUS = {0: "PARITY", 1: "MISMATCH", 2: "ERROR"}
+COMMIT_RE = re.compile(r"^(upstream|mirror)\s+\S+\s+commit=([0-9a-f]{8})\b",
+                       re.MULTILINE)
 
 
 class MatrixError(Exception):
@@ -62,13 +73,57 @@ def load_matrix(path: str) -> list[dict]:
     return legs
 
 
-def build_command(leg: dict) -> list[str]:
+def load_ledger(path: str) -> dict:
+    """Return the recorded legs, or {} when there is no readable ledger."""
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, json.JSONDecodeError):
+        return {}
+    legs = data.get("legs") if isinstance(data, dict) else None
+    return legs if isinstance(legs, dict) else {}
+
+
+def commit_prefixes(text: str) -> dict:
+    """Pull the 8-character commit prefixes out of a checker report."""
+    found: dict[str, str] = {}
+    for side, sha in COMMIT_RE.findall(text):
+        found.setdefault(side, sha)
+    return found
+
+
+def ledger_note(recorded: dict | None, upstream_prefix: str | None,
+                mirror_prefix: str | None) -> str | None:
+    """Explain what moved since the leg was last verified at parity."""
+    if not recorded or not upstream_prefix or not mirror_prefix:
+        return None
+    up_was = (recorded.get("upstream") or {}).get("commit", "")[:8]
+    mirror_was = (recorded.get("mirror") or {}).get("commit", "")[:8]
+    when = recorded.get("checked_at", "unknown")
+    up_moved = bool(up_was) and upstream_prefix != up_was
+    mirror_moved = bool(mirror_was) and mirror_prefix != mirror_was
+    if up_moved and mirror_moved:
+        return (f"both moved since {when} (upstream {up_was}->{upstream_prefix}, "
+                f"mirror {mirror_was}->{mirror_prefix}); differences cannot be "
+                f"attributed to either side")
+    if up_moved:
+        return (f"upstream advanced since {when} ({up_was}->{upstream_prefix}) and "
+                f"the mirror did not: differences are staleness, not mirror drift")
+    if mirror_moved:
+        return (f"mirror changed under a fixed upstream since {when} "
+                f"({mirror_was}->{mirror_prefix}): differences are mirror drift")
+    return f"unchanged since {when}"
+
+
+def build_command(leg: dict, ledger: str | None) -> list[str]:
     cmd = [sys.executable, CHECKER,
            "--upstream", leg["upstream"], "--mirror", leg["mirror"]]
     if leg.get("relocations"):
         cmd += ["--relocations", leg["relocations"]]
     for glob in leg.get("allow_extra", []):
         cmd += ["--allow-extra", glob]
+    if ledger:
+        cmd += ["--ledger", ledger, "--ledger-key", leg["name"]]
     return cmd
 
 
@@ -98,7 +153,14 @@ def main(argv: list[str] | None = None) -> int:
                         help="emit a machine-readable summary")
     parser.add_argument("--verbose", action="store_true",
                         help="print each leg's full output")
+    parser.add_argument("--ledger", default=DEFAULT_LEDGER,
+                        help="ledger of last verified state "
+                             "(default: tools/mirror_ledger.json)")
+    parser.add_argument("--no-ledger", action="store_true",
+                        help="neither read nor update the ledger")
     args = parser.parse_args(argv)
+
+    ledger_path = None if args.no_ledger else args.ledger
 
     try:
         legs = load_matrix(args.matrix)
@@ -113,9 +175,12 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         legs = [leg for leg in legs if leg["name"] in set(args.only)]
 
+    recorded = load_ledger(ledger_path) if ledger_path else {}
+
     results: list[dict] = []
     for leg in legs:
-        completed = subprocess.run(build_command(leg), capture_output=True, text=True)
+        completed = subprocess.run(build_command(leg, ledger_path),
+                                   capture_output=True, text=True)
         result = {
             "name": leg["name"],
             "exit": completed.returncode,
@@ -123,6 +188,11 @@ def main(argv: list[str] | None = None) -> int:
             "summary": last_meaningful_line(completed.stdout),
             "stderr": completed.stderr.strip(),
         }
+        prefixes = commit_prefixes(completed.stdout)
+        note = ledger_note(recorded.get(leg["name"]), prefixes.get("upstream"),
+                           prefixes.get("mirror"))
+        if note:
+            result["ledger_note"] = note
         results.append(result)
         if not args.as_json:
             if args.verbose:
@@ -133,6 +203,8 @@ def main(argv: list[str] | None = None) -> int:
                 print()
             print(f"{leg['name']:<32} exit={result['exit']}  {result['status']}"
                   f"  {result['summary']}")
+            if note:
+                print(f"{'':<32} ledger: {note}")
             if completed.returncode == 2 and completed.stderr.strip():
                 print(f"{'':<32} {completed.stderr.strip().splitlines()[0]}")
 

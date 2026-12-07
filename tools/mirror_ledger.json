@@ -1,0 +1,95 @@
+{
+  "_comment": "Last state at which each leg was verified at parity. Written by tools/mirror_parity.py --ledger (which tools/run_mirror_matrix.py always passes); only a passing leg updates its entry, so a later run can say whether upstream moved and the mirror is merely stale, or whether the mirror itself changed under a fixed upstream. 'expected_tree' is the mirror root tree that the recorded upstream commit demands, and equals 'mirror.tree' at the moment the entry was written. 'checked_at' is ISO-8601; these initial entries record the date only, because the matrix run that produced them did not log a timestamp (entries written by the tool carry full UTC seconds).",
+  "legs": {
+    "daynis_h264_media_stream": {
+      "checked_at": "2026-12-07",
+      "expected_tree": "84cd23751e564beb8054d304abb3afc16c6bb45e",
+      "mirror": {
+        "commit": "e9a552d9fa8409dad4935f4c9dc0ce1f753f8237",
+        "ref": "main",
+        "repo": "j-dhl/daynis_h264_media_stream",
+        "tree": "84cd23751e564beb8054d304abb3afc16c6bb45e"
+      },
+      "relocations": 7,
+      "result": "parity",
+      "upstream": {
+        "commit": "3dd0b694eb5c6c966abfb0a3575d5087506989e0",
+        "ref": "main",
+        "repo": "daynis-olman/daynis_h264_media_stream",
+        "tree": "ca2b8ff7044d2c65f20e9a4bd0edfffc069bdd0f"
+      }
+    },
+    "mobileapp-beta": {
+      "checked_at": "2026-12-07",
+      "expected_tree": "102e641f26c2e03390743ea5b9a0a418c12d4a07",
+      "mirror": {
+        "commit": "20ca14ac40b5881e66b373888d85a8d7112c82db",
+        "ref": "main",
+        "repo": "j-dhl/mobileapp-beta",
+        "tree": "102e641f26c2e03390743ea5b9a0a418c12d4a07"
+      },
+      "relocations": 3,
+      "result": "parity",
+      "upstream": {
+        "commit": "bc77703d9f34bb42d09ab4abd1fe2e7a34153c83",
+        "ref": "main",
+        "repo": "daynis-olman/mobileapp-beta",
+        "tree": "f94f124fcbf80af99a66698cfe3e8ff6eb204127"
+      }
+    },
+    "security-checker": {
+      "checked_at": "2026-12-07",
+      "expected_tree": "4b693f0d896cd7b56c05d77e9db80e94b3a33a35",
+      "mirror": {
+        "commit": "ef0541d48bce1ada9497c19191f79e5a84a11e65",
+        "ref": "main",
+        "repo": "j-dhl/security-checker",
+        "tree": "4b693f0d896cd7b56c05d77e9db80e94b3a33a35"
+      },
+      "relocations": 1,
+      "result": "parity",
+      "upstream": {
+        "commit": "5a32b184fdd38d071cc51cc05f14cf6a04974974",
+        "ref": "master",
+        "repo": "daynis-olman/security-checker",
+        "tree": "eb0d6dde2439f71ee061f6e3615e6561b9cabeca"
+      }
+    },
+    "symfony-docker-compose": {
+      "checked_at": "2026-12-07",
+      "expected_tree": "d17025a07431508983b5a6bffae80483dd07d6ce",
+      "mirror": {
+        "commit": "6a3d0939a1c44543cd1c1d3f1b08600ce186ee2c",
+        "ref": "main",
+        "repo": "j-dhl/symfony-docker-compose",
+        "tree": "d17025a07431508983b5a6bffae80483dd07d6ce"
+      },
+      "relocations": 0,
+      "result": "parity",
+      "upstream": {
+        "commit": "8ac8e14005e4a9dd83580e5adbd5955a46a82316",
+        "ref": "master",
+        "repo": "daynis-olman/symfony-docker-compose",
+        "tree": "d17025a07431508983b5a6bffae80483dd07d6ce"
+      }
+    },
+    "virtual-environments": {
+      "checked_at": "2026-12-07",
+      "expected_tree": "cf328d3e805f31c65ba097cd4e7b988ccbcd7092",
+      "mirror": {
+        "commit": "d904cf09af5281a6627b711fa37b39b9fae32a7d",
+        "ref": "main",
+        "repo": "j-dhl/virtual-environments",
+        "tree": "cf328d3e805f31c65ba097cd4e7b988ccbcd7092"
+      },
+      "relocations": 4,
+      "result": "parity",
+      "upstream": {
+        "commit": "394c19d40893ca8bf8903e7f845e5ab4a42222e5",
+        "ref": "main",
+        "repo": "daynis-olman/virtual-environments",
+        "tree": "d783449b178aa0df1b7697d2a6e87c0d9be72631"
+      }
+    }
+  }
+}

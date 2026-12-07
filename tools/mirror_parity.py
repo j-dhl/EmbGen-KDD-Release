@@ -454,6 +454,51 @@ def describe(finding: dict) -> str:
     return f"{label} {finding['path']}"
 
 
+def write_ledger(path: str, key: str, up_repo: str, up_info: dict,
+                 mir_repo: str, mir_info: dict, relocation_count: int) -> None:
+    """Record the state a passing leg was verified at.
+
+    Only a parity result calls this, so a failing leg leaves the last good
+    anchor in place. That is what lets a later run tell staleness (upstream
+    moved, mirror did not) apart from real drift (the mirror moved under a
+    fixed upstream).
+    """
+    from datetime import datetime, timezone
+
+    entry = {
+        "checked_at": datetime.now(timezone.utc).isoformat(timespec="seconds")
+                              .replace("+00:00", "Z"),
+        "result": "parity",
+        "relocations": relocation_count,
+        "upstream": {"repo": up_repo, "ref": up_info["ref"],
+                     "commit": up_info["commit"], "tree": up_info["tree"]},
+        "mirror": {"repo": mir_repo, "ref": mir_info["ref"],
+                   "commit": mir_info["commit"], "tree": mir_info["tree"]},
+        # The mirror root tree the recorded upstream commit demands. Equal to
+        # the mirror tree at the moment this entry was written; kept apart so
+        # the two anchors can be compared separately later.
+        "expected_tree": mir_info["tree"],
+    }
+
+    data: dict = {"legs": {}}
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            loaded = json.load(handle)
+        if isinstance(loaded, dict) and isinstance(loaded.get("legs"), dict):
+            data = loaded
+    except OSError:
+        pass
+    except json.JSONDecodeError:
+        pass  # a corrupt ledger is replaced rather than blocking the record
+
+    data.setdefault("legs", {})[key] = entry
+    tmp = f"{path}.tmp"
+    with open(tmp, "w", encoding="utf-8") as handle:
+        json.dump(data, handle, indent=2, sort_keys=True)
+        handle.write("\n")
+    os.replace(tmp, path)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Report content and mode differences between a GitHub "
@@ -480,6 +525,12 @@ def main(argv: list[str] | None = None) -> int:
                              "(default: 0.5)")
     parser.add_argument("--api-url", default=DEFAULT_API,
                         help=f"API base URL (default: {DEFAULT_API})")
+    parser.add_argument("--ledger",
+                        help="record the verified state in this ledger file "
+                             "when the leg passes")
+    parser.add_argument("--ledger-key",
+                        help="key to store under in the ledger "
+                             "(default: the mirror repository name)")
     args = parser.parse_args(argv)
 
     try:
@@ -502,6 +553,15 @@ def main(argv: list[str] | None = None) -> int:
     summary: dict[str, int] = {}
     for finding in findings:
         summary[finding["kind"]] = summary.get(finding["kind"], 0) + 1
+
+    if args.ledger and not findings:
+        key = args.ledger_key or mir_repo.split("/")[-1]
+        try:
+            write_ledger(args.ledger, key, up_repo, up_info, mir_repo, mir_info,
+                         len(relocations["relocations"]))
+        except OSError as exc:
+            print(f"warning: cannot update ledger {args.ledger}: {exc}",
+                  file=sys.stderr)
 
     if args.as_json:
         print(json.dumps({

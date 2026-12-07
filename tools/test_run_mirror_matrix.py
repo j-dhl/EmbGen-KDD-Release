@@ -1,0 +1,219 @@
+#!/usr/bin/env python3
+"""Offline tests for the matrix runner's ledger handling.
+
+The runner shells out to the checker, so the end-to-end case points it at a
+stub script that prints the same report shape and records its argv. Nothing
+here touches the network or the real repositories.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import stat
+import sys
+import tempfile
+import textwrap
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import run_mirror_matrix as rr
+import mirror_parity as mp
+
+
+REPORT_MATCH = """\
+upstream  daynis-olman/thing@main  commit=aaaaaaaa tree=bbbbbbbb entries=4
+mirror    j-dhl/thing@main  commit=cccccccc tree=dddddddd entries=5
+relocations 2
+
+RESULT: PARITY (no content or mode differences)
+"""
+
+REPORT_MOVED = """\
+upstream  daynis-olman/thing@main  commit=eeeeeeee tree=ffffffff entries=6
+mirror    j-dhl/thing@main  commit=cccccccc tree=dddddddd entries=5
+relocations 2
+
+CONTENT   some/file  upstream=11111111 mirror=22222222
+
+RESULT: MISMATCH (1 finding(s): content=1)
+"""
+
+
+def entry(upstream: str, mirror: str, when: str = "2026-12-07") -> dict:
+    return {
+        "checked_at": when,
+        "upstream": {"commit": upstream},
+        "mirror": {"commit": mirror},
+        "expected_tree": "d" * 40,
+        "result": "parity",
+    }
+
+
+class LedgerNoteTest(unittest.TestCase):
+    def test_no_recorded_entry_says_nothing(self):
+        self.assertIsNone(rr.ledger_note(None, "aaaaaaaa", "cccccccc"))
+
+    def test_missing_commit_prefixes_say_nothing(self):
+        self.assertIsNone(rr.ledger_note(entry("a" * 40, "c" * 40), None, "cccccccc"))
+
+    def test_nothing_moved(self):
+        note = rr.ledger_note(entry("a" * 40, "c" * 40), "aaaaaaaa", "cccccccc")
+        self.assertEqual(note, "unchanged since 2026-12-07")
+
+    def test_upstream_moved_alone_is_staleness(self):
+        note = rr.ledger_note(entry("a" * 40, "c" * 40), "eeeeeeee", "cccccccc")
+        self.assertIn("upstream advanced since 2026-12-07", note)
+        self.assertIn("staleness, not mirror drift", note)
+
+    def test_mirror_moved_alone_is_drift(self):
+        note = rr.ledger_note(entry("a" * 40, "c" * 40), "aaaaaaaa", "12345678")
+        self.assertIn("mirror changed under a fixed upstream", note)
+        self.assertIn("mirror drift", note)
+
+    def test_both_moved_is_unattributable(self):
+        note = rr.ledger_note(entry("a" * 40, "c" * 40), "eeeeeeee", "12345678")
+        self.assertIn("both moved", note)
+        self.assertIn("cannot be attributed", note)
+
+
+class CommitPrefixTest(unittest.TestCase):
+    def test_prefixes_are_read_per_side(self):
+        prefixes = rr.commit_prefixes(REPORT_MOVED)
+        self.assertEqual(prefixes, {"upstream": "eeeeeeee", "mirror": "cccccccc"})
+
+    def test_no_report_yields_nothing(self):
+        self.assertEqual(rr.commit_prefixes(""), {})
+
+
+class RunnerEndToEndTest(unittest.TestCase):
+    """Point the runner at a stub checker and watch what it does with the ledger."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = self.tmp.name
+        self.stub = os.path.join(self.dir, "stub_checker.py")
+        self.argv_log = os.path.join(self.dir, "argv.json")
+        self.matrix = os.path.join(self.dir, "matrix.json")
+        self.ledger = os.path.join(self.dir, "ledger.json")
+
+        self._write_stub(REPORT_MATCH)
+        with open(self.matrix, "w", encoding="utf-8") as handle:
+            json.dump({"legs": [{"name": "thing",
+                                 "upstream": "daynis-olman/thing@main",
+                                 "mirror": "j-dhl/thing@main"}]}, handle)
+
+        self.original_checker = rr.CHECKER
+        rr.CHECKER = self.stub
+        self.addCleanup(setattr, rr, "CHECKER", self.original_checker)
+
+    def _write_stub(self, report: str) -> None:
+        with open(self.stub, "w", encoding="utf-8") as handle:
+            handle.write(textwrap.dedent(f"""\
+                import json, sys
+                with open({self.argv_log!r}, "w") as out:
+                    json.dump(sys.argv, out)
+                sys.stdout.write({report!r})
+                """))
+        os.chmod(self.stub, os.stat(self.stub).st_mode | stat.S_IEXEC)
+
+    def _run(self, *extra: str) -> str:
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            code = rr.main(["--matrix", self.matrix, "--ledger", self.ledger, *extra])
+        self.assertEqual(code, 0)
+        return buf.getvalue()
+
+    def test_ledger_path_and_key_are_passed_to_the_checker(self):
+        self._run()
+        with open(self.argv_log, "r", encoding="utf-8") as handle:
+            argv = json.load(handle)
+        self.assertIn("--ledger", argv)
+        self.assertEqual(argv[argv.index("--ledger") + 1], self.ledger)
+        self.assertEqual(argv[argv.index("--ledger-key") + 1], "thing")
+
+    def test_recorded_state_is_compared_and_reported(self):
+        with open(self.ledger, "w", encoding="utf-8") as handle:
+            json.dump({"legs": {"thing": entry("a" * 40, "c" * 40)}}, handle)
+        output = self._run()
+        self.assertIn("ledger: unchanged since 2026-12-07", output)
+
+    def test_moved_upstream_is_called_staleness(self):
+        self._write_stub(REPORT_MOVED)
+        with open(self.ledger, "w", encoding="utf-8") as handle:
+            json.dump({"legs": {"thing": entry("a" * 40, "c" * 40)}}, handle)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rr.main(["--matrix", self.matrix, "--ledger", self.ledger])
+        self.assertIn("differences are staleness, not mirror drift", buf.getvalue())
+
+    def test_no_ledger_disables_the_flag_entirely(self):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rr.main(["--matrix", self.matrix, "--no-ledger"])
+        with open(self.argv_log, "r", encoding="utf-8") as handle:
+            argv = json.load(handle)
+        self.assertNotIn("--ledger", argv)
+        self.assertNotIn("ledger:", buf.getvalue())
+
+
+class LedgerWriteTest(unittest.TestCase):
+    """The checker owns the write, so the record carries full SHAs."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = os.path.join(self.tmp.name, "ledger.json")
+
+    def _write(self, key: str = "thing", upstream: str = "a" * 40,
+               mirror: str = "c" * 40, relocations: int = 2) -> None:
+        mp.write_ledger(
+            self.path, key, "daynis-olman/thing",
+            {"ref": "main", "commit": upstream, "tree": "b" * 40},
+            "j-dhl/thing",
+            {"ref": "main", "commit": mirror, "tree": "d" * 40},
+            relocations)
+
+    def _read(self) -> dict:
+        with open(self.path, "r", encoding="utf-8") as handle:
+            return json.load(handle)
+
+    def test_entry_carries_full_shas_and_a_timestamp(self):
+        self._write()
+        record = self._read()["legs"]["thing"]
+        self.assertEqual(record["result"], "parity")
+        self.assertEqual(record["relocations"], 2)
+        self.assertEqual(record["upstream"]["commit"], "a" * 40)
+        self.assertEqual(record["upstream"]["tree"], "b" * 40)
+        self.assertEqual(record["mirror"]["commit"], "c" * 40)
+        self.assertEqual(record["mirror"]["tree"], "d" * 40)
+        self.assertEqual(record["expected_tree"], "d" * 40)
+        self.assertTrue(record["checked_at"].endswith("Z"), record["checked_at"])
+
+    def test_writing_one_leg_keeps_the_others(self):
+        self._write("one")
+        self._write("two", upstream="e" * 40)
+        legs = self._read()["legs"]
+        self.assertEqual(sorted(legs), ["one", "two"])
+        self.assertEqual(legs["two"]["upstream"]["commit"], "e" * 40)
+
+    def test_rewriting_a_leg_replaces_its_entry(self):
+        self._write("one", mirror="c" * 40)
+        self._write("one", mirror="f" * 40)
+        legs = self._read()["legs"]
+        self.assertEqual(legs["one"]["mirror"]["commit"], "f" * 40)
+        self.assertEqual(legs["one"]["expected_tree"], "d" * 40)
+
+    def test_corrupt_ledger_is_replaced_not_fatal(self):
+        with open(self.path, "w", encoding="utf-8") as handle:
+            handle.write("{")
+        self._write()
+        self.assertEqual(sorted(self._read()["legs"]), ["thing"])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
