@@ -309,6 +309,22 @@ class GitClone:
         return self._run(["symbolic-ref", "--short", "HEAD"],
                          cwd=path).decode().strip()
 
+    def refs(self, repo: str) -> dict[str, str]:
+        """Return {full ref name: commit} for branches and tags, without cloning.
+
+        `git ls-remote` answers straight from the remote, so listing refs costs
+        one connection and no REST request. Peeled annotated-tag entries
+        ('refs/tags/v1^{}') are the tag's target object, not a ref of their own.
+        """
+        owner, name = _split_repo(repo)
+        url = f"{self.base_url}/{owner}/{name}"
+        refs: dict[str, str] = {}
+        for line in self._run(["ls-remote", "--heads", "--tags", url]).decode().splitlines():
+            sha, _, ref = line.partition("\t")
+            if ref.startswith(("refs/heads/", "refs/tags/")) and not ref.endswith("^{}"):
+                refs[ref] = sha
+        return refs
+
     def entries(self, repo: str, ref: str | None) -> tuple[dict, dict]:
         """Return (info, entries), the same shapes list_entries produces."""
         path = self._clone(repo)
@@ -536,6 +552,49 @@ def compare(upstream: dict, mirror: dict, relocations: dict, allow_extra: list[s
     return findings
 
 
+def pinned_ref_names(*refs: str | None) -> set[str]:
+    """Full ref names a leg's pinned refs could have.
+
+    The matrix pairs one upstream ref with one mirror ref, and they are allowed
+    to be named differently ('master' mirrored to 'main'). Their content is
+    already compared, so their names must not also be compared, or every
+    renamed branch would read as a stray.
+    """
+    return {f"refs/{kind}/{ref}" for ref in refs if ref
+            for kind in ("heads", "tags")}
+
+
+def compare_refs(upstream: dict, mirror: dict, allow: list[str],
+                 strict: bool = False, skip: set[str] | None = None) -> list[dict]:
+    """Compare branch and tag *names* between the two repositories.
+
+    Commits are not compared: a mirror's history is rewritten by construction,
+    so identical trees sit under different commit SHAs. Only the names can say
+    whether a ref was invented or dropped.
+
+    A ref the mirror has and upstream does not is always reported, because
+    nothing upstream justifies it. An upstream ref the mirror lacks is only a
+    finding in strict mode: these mirrors copy one pinned ref, so treating every
+    upstream tag as a gap would report hundreds of standing differences and
+    drown the real ones.
+    """
+    skip = skip or set()
+
+    def allowed(ref: str) -> bool:
+        return ref in skip or any(fnmatch.fnmatchcase(ref, p) for p in allow)
+
+    findings: list[dict] = []
+    for ref in sorted(set(upstream) | set(mirror)):
+        here, there = upstream.get(ref), mirror.get(ref)
+        if here is None and there is not None and not allowed(ref):
+            findings.append({"kind": "ref-extra", "path": ref,
+                             "upstream": None, "mirror": {"sha": there}})
+        elif there is None and here is not None and strict and not allowed(ref):
+            findings.append({"kind": "ref-missing", "path": ref,
+                             "upstream": {"sha": here}, "mirror": None})
+    return findings
+
+
 # --------------------------------------------------------------------------- #
 # Reporting
 # --------------------------------------------------------------------------- #
@@ -552,6 +611,8 @@ LABELS = {
     "relocation-mode": "RELOC-MODE",
     "relocation-content": "RELOC-CONT",
     "relocation-decode": "RELOC-DEC ",
+    "ref-extra": "REF-EXTRA ",
+    "ref-missing": "REF-GONE  ",
 }
 
 
@@ -722,6 +783,16 @@ def main(argv: list[str] | None = None) -> int:
                         help="record the verified state in this ledger file "
                              "when the leg passes and that state differs "
                              "from what is already recorded")
+    parser.add_argument("--refs", choices=("none", "mirror", "strict"),
+                        default="mirror",
+                        help="compare branch and tag names as well as the pinned "
+                             "ref: 'mirror' fails on refs the mirror has and "
+                             "upstream does not, 'strict' also fails on upstream "
+                             "refs the mirror lacks, 'none' skips (default: "
+                             "mirror; needs the git backend)")
+    parser.add_argument("--allow-ref", action="append", default=[], metavar="GLOB",
+                        help="ref glob to accept as a known difference "
+                             "(repeatable)")
     parser.add_argument("--ledger-key",
                         help="key to store under in the ledger "
                              "(default: the mirror repository name)")
@@ -732,6 +803,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     source = None
+    ref_counts: dict[str, int] | None = None
     try:
         token = os.environ.get(args.token_env, "") or os.environ.get("GH_TOKEN", "")
         up_repo, up_ref = parse_target(args.upstream)
@@ -756,6 +828,22 @@ def main(argv: list[str] | None = None) -> int:
 
         findings = compare(up_entries, mir_entries, relocations, args.allow_extra,
                            source=source, mirror_repo=mir_repo)
+
+        if args.refs != "none":
+            if backend != "git":
+                # ls-remote is the whole trick: it reads refs with no token and
+                # no request budget, which the REST fallback cannot promise.
+                print("note: refs not compared, --refs needs the git backend",
+                      file=sys.stderr)
+            else:
+                up_refs = source.refs(up_repo)
+                mir_refs = source.refs(mir_repo)
+                pinned = pinned_ref_names(up_info["ref"], mir_info["ref"])
+                findings += compare_refs(up_refs, mir_refs, args.allow_ref,
+                                         strict=args.refs == "strict",
+                                         skip=pinned)
+                ref_counts = {"upstream": len(up_refs), "mirror": len(mir_refs),
+                              "upstream_only": len(set(up_refs) - set(mir_refs) - pinned)}
     except ParityError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
@@ -786,6 +874,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.as_json:
         print(json.dumps({
             "backend": backend,
+            "refs": ref_counts,
             "upstream": up_info,
             "mirror": mir_info,
             "relocations": len(relocations["relocations"]),
@@ -806,6 +895,10 @@ def main(argv: list[str] | None = None) -> int:
             print("note      tree listing was truncated by the API; "
                   "walked directory by directory instead")
         print(f"relocations {len(relocations['relocations'])}")
+        if ref_counts:
+            print(f"refs      upstream={ref_counts['upstream']} "
+                  f"mirror={ref_counts['mirror']}  "
+                  f"({ref_counts['upstream_only']} upstream-only not mirrored)")
         print()
         if findings:
             for finding in findings:

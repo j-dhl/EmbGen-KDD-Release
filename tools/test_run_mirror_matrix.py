@@ -206,6 +206,29 @@ class RunnerEndToEndTest(unittest.TestCase):
             argv = json.load(handle)
         self.assertEqual(argv[argv.index("--backend") + 1], "auto")
 
+    def test_refs_mode_reaches_the_checker_and_defaults_to_mirror(self):
+        self._run()
+        with open(self.argv_log, "r", encoding="utf-8") as handle:
+            argv = json.load(handle)
+        self.assertEqual(argv[argv.index("--refs") + 1], "mirror")
+
+        self._run("--refs", "strict")
+        with open(self.argv_log, "r", encoding="utf-8") as handle:
+            argv = json.load(handle)
+        self.assertEqual(argv[argv.index("--refs") + 1], "strict")
+
+    def test_allow_refs_from_the_matrix_are_forwarded(self):
+        with open(self.matrix, "w", encoding="utf-8") as handle:
+            json.dump({"legs": [{"name": "thing",
+                                 "upstream": "daynis-olman/thing@main",
+                                 "mirror": "j-dhl/thing@main",
+                                 "allow_refs": ["refs/tags/*"]}]}, handle)
+        self._run()
+        with open(self.argv_log, "r", encoding="utf-8") as handle:
+            argv = json.load(handle)
+        self.assertEqual(argv[argv.index("--allow-ref") + 1], "refs/tags/*",
+                         "a leg's known ref differences must reach the checker")
+
     def test_backend_is_reported_for_each_leg(self):
         output = self._run()
         self.assertIn("backend=git", output)

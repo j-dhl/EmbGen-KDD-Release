@@ -382,6 +382,59 @@ class HttpRetryTest(unittest.TestCase):
         self.assertIn("503", str(ctx.exception))
 
 
+class RefSetTest(unittest.TestCase):
+    """Branch and tag names are compared; commits are not."""
+
+    UP = {"refs/heads/main": "a" * 40, "refs/tags/v1": "b" * 40}
+    MIR = {"refs/heads/main": "c" * 40, "refs/tags/v1": "d" * 40}
+
+    def test_rewritten_commits_under_the_same_names_are_parity(self):
+        self.assertEqual(mp.compare_refs(self.UP, self.MIR, []), [])
+
+    def test_mirror_only_ref_is_always_a_finding(self):
+        mirror = dict(self.MIR, **{"refs/heads/stray": "e" * 40})
+        findings = mp.compare_refs(self.UP, mirror, [])
+        self.assertEqual([f["kind"] for f in findings], ["ref-extra"])
+        self.assertEqual(findings[0]["path"], "refs/heads/stray")
+
+    def test_upstream_only_ref_is_a_finding_only_in_strict_mode(self):
+        upstream = dict(self.UP, **{"refs/tags/v2": "e" * 40})
+        self.assertEqual(mp.compare_refs(upstream, self.MIR, []), [])
+        findings = mp.compare_refs(upstream, self.MIR, [], strict=True)
+        self.assertEqual([f["kind"] for f in findings], ["ref-missing"])
+        self.assertEqual(findings[0]["path"], "refs/tags/v2")
+
+    def test_allow_globs_accept_a_known_difference(self):
+        mirror = dict(self.MIR, **{"refs/heads/releases/x": "e" * 40})
+        findings = mp.compare_refs(self.UP, mirror, ["refs/heads/releases/*"])
+        self.assertEqual(findings, [])
+
+    def test_allow_globs_apply_to_strict_mode_too(self):
+        upstream = dict(self.UP, **{"refs/tags/v2": "e" * 40})
+        findings = mp.compare_refs(upstream, self.MIR, ["refs/tags/*"], strict=True)
+        self.assertEqual(findings, [])
+
+    def test_the_pinned_ref_may_be_renamed_on_the_mirror(self):
+        upstream = {"refs/heads/master": "a" * 40}
+        mirror = {"refs/heads/main": "c" * 40}
+        findings = mp.compare_refs(upstream, mirror, [], strict=True,
+                                   skip=mp.pinned_ref_names("master", "main"))
+        self.assertEqual(findings, [],
+                         "the matrix declares the master -> main pairing")
+
+    def test_a_stray_branch_beside_a_renamed_pinned_ref_is_still_reported(self):
+        upstream = {"refs/heads/master": "a" * 40}
+        mirror = {"refs/heads/main": "c" * 40, "refs/heads/stray": "e" * 40}
+        findings = mp.compare_refs(upstream, mirror, [],
+                                   skip=mp.pinned_ref_names("master", "main"))
+        self.assertEqual([f["path"] for f in findings], ["refs/heads/stray"])
+
+    def test_vanished_tag_on_the_mirror_is_reported(self):
+        # upstream dropped v1; the mirror still advertises it
+        findings = mp.compare_refs({"refs/heads/main": "a" * 40}, self.MIR, [])
+        self.assertEqual([f["path"] for f in findings], ["refs/tags/v1"])
+
+
 GIT_ENV = {
     "GIT_AUTHOR_NAME": "fixture", "GIT_AUTHOR_EMAIL": "fixture@example.com",
     "GIT_COMMITTER_NAME": "fixture", "GIT_COMMITTER_EMAIL": "fixture@example.com",
@@ -503,6 +556,32 @@ class GitCloneBackendTest(unittest.TestCase):
         self.assertEqual(data, b"alpha\n")
         self.assertEqual(mp.git_blob_sha(data), entries["a.txt"]["sha"])
 
+    def test_refs_are_listed_without_cloning(self):
+        up = Repo(self.root, "daynis-olman", "thing")
+        up.write("a.txt", b"alpha\n")
+        up.commit()
+        _git(up.work, "branch", "side")
+        _git(up.work, "tag", "v1")
+        up.publish()
+
+        refs = self.reader(up).refs(up.repo)
+
+        self.assertEqual(sorted(refs), ["refs/heads/main", "refs/heads/side",
+                                        "refs/tags/v1"])
+        self.assertEqual(refs["refs/heads/main"], up.rev("main"))
+
+    def test_annotated_tag_peel_is_not_a_ref_of_its_own(self):
+        up = Repo(self.root, "daynis-olman", "thing")
+        up.write("a.txt", b"alpha\n")
+        up.commit()
+        _git(up.work, "tag", "-a", "v1", "-m", "annotated")
+        up.publish()
+
+        refs = self.reader(up).refs(up.repo)
+
+        self.assertEqual(sorted(refs), ["refs/heads/main", "refs/tags/v1"],
+                         "the peeled '^{}' entry is the tag target, not a ref")
+
     def test_missing_repository_points_at_the_api_route(self):
         ghost = Repo(self.root, "daynis-olman", "ghost")  # never published
         with self.assertRaises(mp.ParityError) as ctx:
@@ -599,6 +678,68 @@ class GitCloneBackendTest(unittest.TestCase):
         self.assertRegex(seen_record["last_seen"],
                          r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
         self.assertEqual(seen_record["mirror"], mir.rev("main"))
+
+    def test_stray_mirror_branch_fails_the_leg(self):
+        up, mir, relocations, _ = self._relocated_pair()
+        _git(mir.work, "branch", "stray")
+        mir.publish()
+        reloc_path = os.path.join(self.root, "relocs.json")
+        with open(reloc_path, "w", encoding="utf-8") as handle:
+            json.dump(relocations, handle)
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = mp.main(["--backend", "git",
+                            "--upstream", f"{up.repo}@main",
+                            "--mirror", f"{mir.repo}@main",
+                            "--relocations", reloc_path,
+                            "--git-url-base", up.url_base])
+
+        self.assertEqual(code, 1, "a ref only the mirror has is a difference")
+        self.assertRegex(out.getvalue(), r"REF-EXTRA\s+refs/heads/stray")
+
+    def test_refs_can_be_switched_off(self):
+        up, mir, relocations, _ = self._relocated_pair()
+        _git(mir.work, "branch", "stray")
+        mir.publish()
+        reloc_path = os.path.join(self.root, "relocs.json")
+        with open(reloc_path, "w", encoding="utf-8") as handle:
+            json.dump(relocations, handle)
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            code = mp.main(["--backend", "git", "--refs", "none",
+                            "--upstream", f"{up.repo}@main",
+                            "--mirror", f"{mir.repo}@main",
+                            "--relocations", reloc_path,
+                            "--git-url-base", up.url_base])
+
+        self.assertEqual(code, 0, "--refs none restores tree-only comparison")
+
+    def test_strict_mode_reports_an_upstream_ref_the_mirror_lacks(self):
+        up, mir, relocations, _ = self._relocated_pair()
+        _git(up.work, "tag", "v9.9.9")
+        up.publish()
+        reloc_path = os.path.join(self.root, "relocs.json")
+        with open(reloc_path, "w", encoding="utf-8") as handle:
+            json.dump(relocations, handle)
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            default = mp.main(["--backend", "git",
+                               "--upstream", f"{up.repo}@main",
+                               "--mirror", f"{mir.repo}@main",
+                               "--relocations", reloc_path,
+                               "--git-url-base", up.url_base])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            strict = mp.main(["--backend", "git", "--refs", "strict",
+                              "--upstream", f"{up.repo}@main",
+                              "--mirror", f"{mir.repo}@main",
+                              "--relocations", reloc_path,
+                              "--git-url-base", up.url_base])
+
+        self.assertEqual(default, 0, "one pinned ref is mirrored, tags are not")
+        self.assertEqual(strict, 1)
+        self.assertRegex(out.getvalue(), r"REF-GONE\s+refs/tags/v9\.9\.9")
 
     def test_explicit_git_backend_reports_a_clone_failure(self):
         ghost = Repo(self.root, "daynis-olman", "ghost")

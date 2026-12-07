@@ -19,6 +19,11 @@ and the REST API is never called. Use --backend api for private mirrors.
 Each leg also reports which backend read it, so an --backend auto fallback to
 the API (the only path that spends quota) is visible instead of silent.
 
+Branch and tag names are compared alongside the pinned ref (--refs), so a
+branch that exists only on the mirror is a finding instead of an invisible
+difference. A leg's matrix entry can list allow_refs globs for refs that are
+expected to differ.
+
 The tracked ledger says when each leg's state last changed. When it was last
 confirmed is a different fact and lives in an untracked side file (--seen),
 written on every passing leg, so repeated runs can print a precise "last
@@ -154,14 +159,16 @@ def ledger_note(recorded: dict | None, upstream_prefix: str | None,
 
 
 def build_command(leg: dict, ledger: str | None, backend: str = "auto",
-                  seen: str | None = None) -> list[str]:
+                  seen: str | None = None, refs: str = "mirror") -> list[str]:
     cmd = [sys.executable, CHECKER,
            "--upstream", leg["upstream"], "--mirror", leg["mirror"],
-           "--backend", backend]
+           "--backend", backend, "--refs", refs]
     if leg.get("relocations"):
         cmd += ["--relocations", leg["relocations"]]
     for glob in leg.get("allow_extra", []):
         cmd += ["--allow-extra", glob]
+    for ref in leg.get("allow_refs", []):
+        cmd += ["--allow-ref", ref]
     if ledger or seen:
         cmd += ["--ledger-key", leg["name"]]
     if ledger:
@@ -210,6 +217,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--backend", choices=("auto", "api", "git"), default="auto",
                         help="how each leg reads the repositories; 'git' spends "
                              "no API quota (default: auto)")
+    parser.add_argument("--refs", choices=("none", "mirror", "strict"),
+                        default="mirror",
+                        help="compare branch and tag names too: 'mirror' fails "
+                             "on refs only the mirror has, 'strict' also fails "
+                             "on upstream refs the mirror lacks (default: mirror)")
     args = parser.parse_args(argv)
 
     ledger_path = None if args.no_ledger else args.ledger
@@ -233,7 +245,7 @@ def main(argv: list[str] | None = None) -> int:
     results: list[dict] = []
     for leg in legs:
         completed = subprocess.run(build_command(leg, ledger_path, args.backend,
-                                                 seen_path),
+                                                 seen_path, args.refs),
                                    capture_output=True, text=True)
         result = {
             "name": leg["name"],
