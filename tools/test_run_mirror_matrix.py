@@ -48,7 +48,6 @@ def entry(upstream: str, mirror: str, when: str = "2026-12-07") -> dict:
         "checked_at": when,
         "upstream": {"commit": upstream},
         "mirror": {"commit": mirror},
-        "expected_tree": "d" * 40,
         "result": "parity",
     }
 
@@ -199,7 +198,8 @@ class LedgerWriteTest(unittest.TestCase):
         self.assertEqual(record["upstream"]["tree"], "b" * 40)
         self.assertEqual(record["mirror"]["commit"], "c" * 40)
         self.assertEqual(record["mirror"]["tree"], "d" * 40)
-        self.assertEqual(record["expected_tree"], "d" * 40)
+        self.assertNotIn("expected_tree", record,
+                         "the mirror tree must not be dressed up as a second anchor")
         self.assertTrue(record["checked_at"].endswith("Z"), record["checked_at"])
 
     def test_writing_one_leg_keeps_the_others(self):
@@ -214,7 +214,7 @@ class LedgerWriteTest(unittest.TestCase):
         self._write("one", mirror="f" * 40)
         legs = self._read()["legs"]
         self.assertEqual(legs["one"]["mirror"]["commit"], "f" * 40)
-        self.assertEqual(legs["one"]["expected_tree"], "d" * 40)
+        self.assertEqual(legs["one"]["mirror"]["tree"], "d" * 40)
 
     def test_unchanged_state_leaves_the_file_untouched(self):
         self.assertTrue(self._write(), "the first record must be written")
@@ -265,6 +265,25 @@ class LedgerWriteTest(unittest.TestCase):
             json.dump({"legs": {"thing": {"checked_at": "2026-12-07"}}}, handle)
         self.assertTrue(self._write(), "an unusable entry cannot count as unchanged")
         self.assertEqual(self._read()["legs"]["thing"]["upstream"]["commit"], "a" * 40)
+
+    def test_legacy_expected_tree_does_not_force_a_rewrite(self):
+        # Ledgers written before the field was dropped still carry it. It no
+        # longer describes state, so it must not trigger churn on its own.
+        legacy = {"legs": {"thing": {
+            "checked_at": "2026-12-07",
+            "expected_tree": "d" * 40,
+            "relocations": 2,
+            "result": "parity",
+            "upstream": {"repo": "daynis-olman/thing", "ref": "main",
+                         "commit": "a" * 40, "tree": "b" * 40},
+            "mirror": {"repo": "j-dhl/thing", "ref": "main",
+                       "commit": "c" * 40, "tree": "d" * 40}}}}
+        with open(self.path, "w", encoding="utf-8") as handle:
+            json.dump(legacy, handle)
+        self._age()
+
+        self.assertFalse(self._write(), "an unchanged leg must not be rewritten")
+        self.assertEqual(os.stat(self.path).st_mtime, 946684800.0)
 
     def test_corrupt_ledger_is_replaced_not_fatal(self):
         with open(self.path, "w", encoding="utf-8") as handle:

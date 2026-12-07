@@ -469,8 +469,7 @@ def ledger_state(entry: dict | None) -> tuple:
         value = entry.get(side)
         sides.append(tuple(value.get(field) for field in LEDGER_STATE_SIDES)
                      if isinstance(value, dict) else ())
-    return (entry.get("result"), entry.get("relocations"),
-            entry.get("expected_tree"), *sides)
+    return (entry.get("result"), entry.get("relocations"), *sides)
 
 
 def write_ledger(path: str, key: str, up_repo: str, up_info: dict,
@@ -483,7 +482,7 @@ def write_ledger(path: str, key: str, up_repo: str, up_info: dict,
     fixed upstream).
 
     Returns whether the file was written. An entry whose state (commits, refs,
-    trees, relocation count, expected tree) is already what was just verified
+    trees, relocation count) is already what was just verified
     is left byte-for-byte alone, so a routine run does not churn the tracked
     ledger or refresh 'checked_at' without cause.
     """
@@ -498,10 +497,10 @@ def write_ledger(path: str, key: str, up_repo: str, up_info: dict,
                      "commit": up_info["commit"], "tree": up_info["tree"]},
         "mirror": {"repo": mir_repo, "ref": mir_info["ref"],
                    "commit": mir_info["commit"], "tree": mir_info["tree"]},
-        # The mirror root tree the recorded upstream commit demands. Equal to
-        # the mirror tree at the moment this entry was written; kept apart so
-        # the two anchors can be compared separately later.
-        "expected_tree": mir_info["tree"],
+        # Deliberately no "expected_tree": a relocated file's blobs are
+        # mirror-side artifacts (base64/gzip payloads and how they were split),
+        # so no mirror root tree can be derived from the upstream side. Storing
+        # the mirror's own tree under that name would anchor nothing.
     }
 
     data: dict = {"legs": {}}
