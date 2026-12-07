@@ -20,6 +20,18 @@ Usage:
         --mirror j-dhl/virtual-environments@main \
         --relocations tools/relocations.virtual-environments.json
 
+Both sides can also be read with git alone, which spends no API quota:
+
+    python tools/mirror_parity.py --backend git \
+        --upstream daynis-olman/virtual-environments@main \
+        --mirror j-dhl/virtual-environments@main \
+        --relocations tools/relocations.virtual-environments.json
+
+The git backend clones each repository anonymously and lists it with
+`git ls-tree`, so it needs no token and no request budget; it can only read
+public repositories. --backend auto (the default) tries git first and falls
+back to the REST API, which is what private mirrors need.
+
 Exit codes:
     0  parity
     1  differences found
@@ -64,7 +76,10 @@ import gzip
 import hashlib
 import json
 import os
+import shutil
+import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -219,6 +234,125 @@ def parse_target(text: str) -> tuple[str, str | None]:
     return text, None
 
 
+class GitClone:
+    """Read a public repository with git alone, spending no API quota.
+
+    `git clone --bare` followed by `git ls-tree -r -t` yields exactly what the
+    tree API yields: the same paths, modes, blob SHAs and root tree SHA, in one
+    object per path including the directories. Blob contents for relocated
+    files come out of the clone itself, so a full matrix pass makes zero REST
+    requests and cannot be throttled by a quota shared with anyone else.
+
+    The clone is anonymous: git is never handed a credential and prompts are
+    disabled, so a private repository fails immediately with the pointer to
+    --backend api, which is the route that can use a token.
+
+    The clone is full rather than blob-filtered, because the ref under test may
+    be any commit and lazily fetching one blob at a time costs more round trips
+    than these repositories cost to download whole.
+
+    It exposes the subset of the GitHub client the comparison uses (entries
+    and blob_bytes), which keeps one comparison path for both backends.
+    """
+
+    def __init__(self, base_url: str = "https://github.com",
+                 timeout: float = 300.0, git: str = "git",
+                 workdir: str | None = None):
+        self.base_url = base_url.rstrip("/")
+        self.timeout = timeout
+        self.git = git
+        self._dir = workdir or tempfile.mkdtemp(prefix="mirror-parity-")
+        self._clones: dict[str, str] = {}
+
+    def close(self) -> None:
+        shutil.rmtree(self._dir, ignore_errors=True)
+        self._clones.clear()
+
+    def __enter__(self) -> "GitClone":
+        return self
+
+    def __exit__(self, *exc) -> bool:
+        self.close()
+        return False
+
+    def _run(self, args: list[str], cwd: str | None = None) -> bytes:
+        env = dict(os.environ)
+        env["GIT_TERMINAL_PROMPT"] = "0"
+        env["GIT_CONFIG_NOSYSTEM"] = "1"
+        try:
+            proc = subprocess.run([self.git, *args], cwd=cwd, env=env,
+                                  capture_output=True, timeout=self.timeout)
+        except FileNotFoundError as exc:
+            raise ParityError(f"cannot run {self.git!r}: {exc}") from exc
+        except subprocess.TimeoutExpired as exc:
+            raise ParityError(
+                f"git {args[0]} timed out after {self.timeout:g}s") from exc
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout).decode("utf-8", "replace").strip()
+            raise ParityError(f"git {args[0]} failed ({proc.returncode}): {detail[:300]}")
+        return proc.stdout
+
+    def _clone(self, repo: str) -> str:
+        cached = self._clones.get(repo)
+        if cached is not None:
+            return cached
+        owner, name = _split_repo(repo)
+        url = f"{self.base_url}/{owner}/{name}"
+        dest = os.path.join(self._dir, f"{owner}-{name}.git")
+        shutil.rmtree(dest, ignore_errors=True)
+        try:
+            self._run(["clone", "--bare", "--quiet", url, dest])
+        except ParityError as exc:
+            raise ParityError(
+                f"cannot clone {url} anonymously: {exc}. Only public repositories "
+                f"can be read this way; for a private one use --backend api with "
+                f"GITHUB_TOKEN set.") from exc
+        self._clones[repo] = dest
+        return dest
+
+    def _rev(self, path: str, ref: str, kind: str) -> str:
+        out = self._run(["rev-parse", "--verify", f"{ref}^{{{kind}}}"], cwd=path)
+        sha = out.decode().strip()
+        if not sha:
+            raise ParityError(f"cannot resolve {ref} to a {kind}")
+        return sha
+
+    def default_branch(self, repo: str) -> str:
+        path = self._clone(repo)
+        name = self._run(["symbolic-ref", "--short", "HEAD"], cwd=path).decode().strip()
+        if not name:
+            raise ParityError(f"cannot determine the default branch of {repo}")
+        return name
+
+    def entries(self, repo: str, ref: str | None) -> tuple[dict, dict]:
+        """Return (info, entries), the same shapes list_entries produces."""
+        path = self._clone(repo)
+        if ref is None:
+            ref = self.default_branch(repo)
+        commit = self._rev(path, ref, "commit")
+        tree = self._rev(path, ref, "tree")
+
+        entries: dict[str, dict] = {}
+        listing = self._run(["ls-tree", "-r", "-t", "-z", ref], cwd=path)
+        for record in listing.split(b"\0"):
+            if not record:
+                continue
+            meta, _, name = record.partition(b"\t")
+            mode, kind, sha = meta.split()
+            entries[name.decode("utf-8", "surrogateescape")] = {
+                "mode": mode.decode(),
+                "type": kind.decode(),
+                "sha": sha.decode(),
+            }
+
+        info = {"repo": repo, "ref": ref, "commit": commit, "tree": tree,
+                "entries": len(entries), "truncated": False}
+        return info, entries
+
+    def blob_bytes(self, repo: str, blob_sha: str) -> bytes:
+        return self._run(["cat-file", "blob", blob_sha], cwd=self._clone(repo))
+
+
 # --------------------------------------------------------------------------- #
 # Tree enumeration
 # --------------------------------------------------------------------------- #
@@ -306,8 +440,8 @@ def load_relocations(path: str | None) -> dict:
     return {"relocations": relocations, "mirror_only": data.get("mirror_only", [])}
 
 
-def decode_parts(gh: GitHub, repo: str, parts: list[dict], encoding: str) -> bytes:
-    raw = b"".join(gh.blob_bytes(repo, part["sha"]) for part in parts)
+def decode_parts(source, repo: str, parts: list[dict], encoding: str) -> bytes:
+    raw = b"".join(source.blob_bytes(repo, part["sha"]) for part in parts)
     if encoding == "raw":
         return raw
     try:
@@ -328,7 +462,9 @@ def decode_parts(gh: GitHub, repo: str, parts: list[dict], encoding: str) -> byt
 
 
 def compare(upstream: dict, mirror: dict, relocations: dict, allow_extra: list[str],
-            gh: GitHub | None = None, mirror_repo: str | None = None) -> list[dict]:
+            source=None, mirror_repo: str | None = None) -> list[dict]:
+    """Compare two entry maps. `source` supplies blob bytes for relocated parts
+    and may be either backend: GitHub or GitClone."""
     findings: list[dict] = []
     specs = {spec["upstream"]: spec for spec in relocations["relocations"]}
     part_paths = {part for spec in relocations["relocations"] for part in spec["mirror"]}
@@ -398,10 +534,10 @@ def compare(upstream: dict, mirror: dict, relocations: dict, allow_extra: list[s
                 findings.append({"kind": "relocation-mode", "path": part,
                                  "upstream": {"mode": expected_mode},
                                  "mirror": node})
-        if gh is None or mirror_repo is None:
+        if source is None or mirror_repo is None:
             continue
         try:
-            data = decode_parts(gh, mirror_repo, parts, spec["encoding"])
+            data = decode_parts(source, mirror_repo, parts, spec["encoding"])
         except ParityError as exc:
             findings.append({"kind": "relocation-decode", "path": upstream_path,
                              "upstream": entry, "mirror": None, "detail": str(exc)})
@@ -553,6 +689,16 @@ def main(argv: list[str] | None = None) -> int:
                              "(default: 0.5)")
     parser.add_argument("--api-url", default=DEFAULT_API,
                         help=f"API base URL (default: {DEFAULT_API})")
+    parser.add_argument("--backend", choices=("auto", "api", "git"), default="auto",
+                        help="how to read the repositories: 'git' clones them "
+                             "anonymously and spends no API quota, 'api' uses "
+                             "the REST API, 'auto' tries git and falls back to "
+                             "the API (default: auto)")
+    parser.add_argument("--git-url-base", default="https://github.com",
+                        help="base URL for anonymous clones "
+                             "(default: https://github.com)")
+    parser.add_argument("--clone-timeout", type=float, default=300.0,
+                        help="seconds allowed per git command (default: 300)")
     parser.add_argument("--ledger",
                         help="record the verified state in this ledger file "
                              "when the leg passes and that state differs "
@@ -562,22 +708,45 @@ def main(argv: list[str] | None = None) -> int:
                              "(default: the mirror repository name)")
     args = parser.parse_args(argv)
 
+    clone: GitClone | None = None
     try:
         token = os.environ.get(args.token_env, "") or os.environ.get("GH_TOKEN", "")
-        gh = GitHub(token or None, args.api_url,
-                    max_attempts=args.max_attempts, base_delay=args.retry_delay)
-
         up_repo, up_ref = parse_target(args.upstream)
         mir_repo, mir_ref = parse_target(args.mirror)
         relocations = load_relocations(args.relocations)
+        source = None
+        backend = "api"
 
-        up_info, up_entries = list_entries(gh, up_repo, up_ref)
-        mir_info, mir_entries = list_entries(gh, mir_repo, mir_ref)
+        if args.backend in ("auto", "git"):
+            try:
+                clone = GitClone(args.git_url_base, timeout=args.clone_timeout)
+                up_info, up_entries = clone.entries(up_repo, up_ref)
+                mir_info, mir_entries = clone.entries(mir_repo, mir_ref)
+                source, backend = clone, "git"
+            except ParityError as exc:
+                if clone is not None:
+                    clone.close()
+                    clone = None
+                if args.backend == "git":
+                    raise
+                print(f"note: anonymous git read failed ({exc}); falling back "
+                      f"to the API", file=sys.stderr)
+
+        if source is None:
+            gh = GitHub(token or None, args.api_url,
+                        max_attempts=args.max_attempts, base_delay=args.retry_delay)
+            up_info, up_entries = list_entries(gh, up_repo, up_ref)
+            mir_info, mir_entries = list_entries(gh, mir_repo, mir_ref)
+            source = gh
+
         findings = compare(up_entries, mir_entries, relocations, args.allow_extra,
-                           gh=gh, mirror_repo=mir_repo)
+                           source=source, mirror_repo=mir_repo)
     except ParityError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
+    finally:
+        if clone is not None:
+            clone.close()
 
     summary: dict[str, int] = {}
     for finding in findings:
@@ -594,6 +763,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.as_json:
         print(json.dumps({
+            "backend": backend,
             "upstream": up_info,
             "mirror": mir_info,
             "relocations": len(relocations["relocations"]),
@@ -602,6 +772,8 @@ def main(argv: list[str] | None = None) -> int:
             "parity": not findings,
         }, indent=2))
     else:
+        print(f"backend   {backend}"
+              + ("  (anonymous git, no API requests)" if backend == "git" else ""))
         print(f"upstream  {up_repo}@{up_info['ref']}  "
               f"commit={up_info['commit'][:8]} tree={up_info['tree'][:8]} "
               f"entries={up_info['entries']}")

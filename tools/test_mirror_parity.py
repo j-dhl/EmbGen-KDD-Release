@@ -16,11 +16,16 @@ Run with:
 
 from __future__ import annotations
 
+import base64
+import contextlib
 import email.message
 import io
 import json
 import os
+import shutil
+import subprocess
 import sys
+import tempfile
 import unittest
 import urllib.error
 from unittest import mock
@@ -364,6 +369,254 @@ class HttpRetryTest(unittest.TestCase):
                 gh._request("/x")
         self.assertEqual(calls["n"], 3)
         self.assertIn("503", str(ctx.exception))
+
+
+GIT_ENV = {
+    "GIT_AUTHOR_NAME": "fixture", "GIT_AUTHOR_EMAIL": "fixture@example.com",
+    "GIT_COMMITTER_NAME": "fixture", "GIT_COMMITTER_EMAIL": "fixture@example.com",
+    "GIT_AUTHOR_DATE": "2026-01-01T00:00:00+0000",
+    "GIT_COMMITTER_DATE": "2026-01-01T00:00:00+0000",
+    "GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_NOSYSTEM": "1",
+}
+
+
+def _git(cwd: str, *args: str) -> str:
+    proc = subprocess.run(["git", *args], cwd=cwd, capture_output=True,
+                          env={**os.environ, **GIT_ENV})
+    if proc.returncode != 0:
+        raise AssertionError(f"git {' '.join(args)} failed: "
+                             f"{proc.stderr.decode()[:400]}")
+    return proc.stdout.decode()
+
+
+class Repo:
+    """A throwaway repository, published for cloning under remotes/<owner>/<name>."""
+
+    def __init__(self, root: str, owner: str, name: str):
+        self.root = root
+        self.repo = f"{owner}/{name}"
+        self.remotes = os.path.join(root, "remotes")
+        self.bare = os.path.join(self.remotes, owner, name)
+        self.work = tempfile.mkdtemp(dir=root)
+        _git(self.work, "-c", "init.defaultBranch=main", "init", "-q")
+
+    @property
+    def url_base(self) -> str:
+        return "file://" + self.remotes
+
+    def write(self, path: str, data: bytes = b"", *, mode: int | None = None,
+              symlink: str | None = None) -> None:
+        full = os.path.join(self.work, path)
+        parent = os.path.dirname(full)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        if symlink is not None:
+            os.symlink(symlink, full)
+            return
+        with open(full, "wb") as handle:
+            handle.write(data)
+        if mode is not None:
+            os.chmod(full, mode)
+
+    def commit(self, message: str = "fixture") -> str:
+        _git(self.work, "add", "-A")
+        _git(self.work, "commit", "-q", "-m", message)
+        return _git(self.work, "rev-parse", "HEAD").strip()
+
+    def publish(self) -> None:
+        shutil.rmtree(self.bare, ignore_errors=True)
+        os.makedirs(os.path.dirname(self.bare), exist_ok=True)
+        _git(self.root, "clone", "--bare", "--quiet", self.work, self.bare)
+
+    def rev(self, spec: str) -> str:
+        return _git(self.bare, "rev-parse", spec).strip()
+
+
+@unittest.skipUnless(shutil.which("git"), "the clone backend needs git")
+class GitCloneBackendTest(unittest.TestCase):
+    """The quota-free path: anonymous clones listed with git ls-tree."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = self.tmp.name
+
+    def reader(self, repo: Repo) -> mp.GitClone:
+        clone = mp.GitClone(repo.url_base)
+        self.addCleanup(clone.close)
+        return clone
+
+    def test_entries_match_git_itself(self):
+        up = Repo(self.root, "daynis-olman", "thing")
+        up.write("a.txt", b"alpha\n")
+        up.write("run.sh", b"#!/bin/sh\n", mode=0o755)
+        up.write("sub/b.txt", b"beta\n")
+        up.write("sub/deep/c.md", b"gamma\n")
+        up.write("link", symlink="a.txt")
+        up.commit()
+        up.publish()
+
+        info, entries = self.reader(up).entries(up.repo, "main")
+
+        self.assertEqual(info["ref"], "main")
+        self.assertEqual(info["commit"], up.rev("main"))
+        self.assertEqual(info["tree"], up.rev("main^{tree}"))
+        self.assertEqual(info["entries"], len(entries))
+        self.assertFalse(info["truncated"], "a clone is never truncated")
+        self.assertEqual(entries["a.txt"]["sha"], up.rev("main:a.txt"))
+        self.assertEqual(entries["sub/deep/c.md"]["sha"], up.rev("main:sub/deep/c.md"))
+        self.assertEqual(entries["run.sh"]["mode"], "100755")
+        self.assertEqual(entries["link"]["mode"], "120000")
+        self.assertEqual(entries["sub"]["mode"], "040000")
+        self.assertEqual(entries["sub"]["type"], "tree")
+
+    def test_default_branch_is_resolved_from_the_clone(self):
+        up = Repo(self.root, "daynis-olman", "thing")
+        up.write("a.txt", b"alpha\n")
+        up.commit()
+        up.publish()
+
+        info, _ = self.reader(up).entries(up.repo, None)
+        self.assertEqual(info["ref"], "main")
+
+    def test_blob_bytes_come_from_the_clone(self):
+        up = Repo(self.root, "daynis-olman", "thing")
+        up.write("a.txt", b"alpha\n")
+        up.commit()
+        up.publish()
+        clone = self.reader(up)
+        _, entries = clone.entries(up.repo, "main")
+
+        data = clone.blob_bytes(up.repo, entries["a.txt"]["sha"])
+
+        self.assertEqual(data, b"alpha\n")
+        self.assertEqual(mp.git_blob_sha(data), entries["a.txt"]["sha"])
+
+    def test_missing_repository_points_at_the_api_route(self):
+        ghost = Repo(self.root, "daynis-olman", "ghost")  # never published
+        with self.assertRaises(mp.ParityError) as ctx:
+            self.reader(ghost).entries(ghost.repo, "main")
+
+        message = str(ctx.exception)
+        self.assertIn("cannot clone", message)
+        self.assertIn("--backend api", message,
+                      "a private or renamed repository needs the token route")
+
+    def _relocated_pair(self):
+        payload = b"\x89PNG\r\n\x1a\n" + bytes(range(64))
+        up = Repo(self.root, "daynis-olman", "thing")
+        up.write("app.png", payload)
+        up.write("a.txt", b"alpha\n")
+        up.commit()
+        up.publish()
+
+        mir = Repo(self.root, "j-dhl", "thing")
+        mir.write("a.txt", b"alpha\n")
+        mir.write(".mirror-binary/app.png.b64", base64.b64encode(payload) + b"\n")
+        mir.write(".mirror-binary/README.md", b"payloads live here\n")
+        mir.commit()
+        mir.publish()
+
+        relocations = {
+            "relocations": [{"upstream": "app.png",
+                             "mirror": [".mirror-binary/app.png.b64"],
+                             "encoding": "base64"}],
+            "mirror_only": [".mirror-binary/README.md"],
+        }
+        return up, mir, relocations, payload
+
+    def test_relocated_file_reaches_parity_through_clones(self):
+        up, mir, relocations, _ = self._relocated_pair()
+        clone = self.reader(up)
+        _, up_entries = clone.entries(up.repo, "main")
+        _, mir_entries = clone.entries(mir.repo, "main")
+
+        findings = mp.compare(up_entries, mir_entries, relocations, [],
+                              source=clone, mirror_repo=mir.repo)
+
+        self.assertEqual(findings, [], "decoding through the clone must find parity")
+
+    def test_corrupted_payload_is_reported_through_clones(self):
+        up, mir, relocations, payload = self._relocated_pair()
+        mir.write(".mirror-binary/app.png.b64", base64.b64encode(payload + b"x") + b"\n")
+        mir.commit("corrupt the payload")
+        mir.publish()
+
+        clone = self.reader(up)
+        _, up_entries = clone.entries(up.repo, "main")
+        _, mir_entries = clone.entries(mir.repo, "main")
+        findings = mp.compare(up_entries, mir_entries, relocations, [],
+                              source=clone, mirror_repo=mir.repo)
+
+        self.assertEqual([f["kind"] for f in findings], ["relocation-content"])
+
+    def test_main_with_git_backend_never_calls_the_api(self):
+        up, mir, relocations, _ = self._relocated_pair()
+        reloc_path = os.path.join(self.root, "relocs.json")
+        with open(reloc_path, "w", encoding="utf-8") as handle:
+            json.dump(relocations, handle)
+        ledger = os.path.join(self.root, "ledger.json")
+
+        def forbidden(*args, **kwargs):
+            raise AssertionError("the git backend must not touch the REST API")
+
+        out = io.StringIO()
+        with mock.patch.object(mp.urllib.request, "urlopen", forbidden), \
+                contextlib.redirect_stdout(out):
+            code = mp.main(["--backend", "git",
+                            "--upstream", f"{up.repo}@main",
+                            "--mirror", f"{mir.repo}@main",
+                            "--relocations", reloc_path,
+                            "--git-url-base", up.url_base,
+                            "--ledger", ledger])
+
+        self.assertEqual(code, 0, out.getvalue())
+        self.assertIn("backend   git", out.getvalue())
+        self.assertIn("no API requests", out.getvalue())
+        with open(ledger, "r", encoding="utf-8") as handle:
+            record = json.load(handle)["legs"]["thing"]
+        self.assertEqual(record["result"], "parity")
+        self.assertEqual(record["upstream"]["commit"], up.rev("main"))
+
+    def test_explicit_git_backend_reports_a_clone_failure(self):
+        ghost = Repo(self.root, "daynis-olman", "ghost")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+            code = mp.main(["--backend", "git",
+                            "--upstream", f"{ghost.repo}@main",
+                            "--mirror", f"{ghost.repo}@main",
+                            "--git-url-base", ghost.url_base])
+
+        self.assertEqual(code, 2, "an unreadable repository is an error, not drift")
+        self.assertIn("cannot clone", err.getvalue())
+
+    def test_auto_falls_back_to_the_api(self):
+        entries = {"a.txt": {"mode": "100644", "type": "blob", "sha": "a" * 40}}
+        info = {"repo": "daynis-olman/thing", "ref": "main", "commit": "c" * 40,
+                "tree": "d" * 40, "entries": 1, "truncated": False}
+
+        class BrokenClone:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def entries(self, repo, ref):
+                raise mp.ParityError("no git here")
+
+            def close(self):
+                pass
+
+        err = io.StringIO()
+        with mock.patch.object(mp, "GitClone", BrokenClone), \
+                mock.patch.object(mp, "GitHub", lambda *a, **k: object()), \
+                mock.patch.object(mp, "list_entries",
+                                  lambda gh, repo, ref: (info, entries)), \
+                contextlib.redirect_stderr(err), \
+                contextlib.redirect_stdout(io.StringIO()):
+            code = mp.main(["--upstream", "daynis-olman/thing@main",
+                            "--mirror", "j-dhl/thing@main"])
+
+        self.assertEqual(code, 0)
+        self.assertIn("falling back to the API", err.getvalue())
 
 
 if __name__ == "__main__":

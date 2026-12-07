@@ -150,6 +150,19 @@ class RunnerEndToEndTest(unittest.TestCase):
             rr.main(["--matrix", self.matrix, "--ledger", self.ledger])
         self.assertIn("differences are staleness, not mirror drift", buf.getvalue())
 
+    def test_backend_is_forwarded_to_the_checker(self):
+        self._run("--backend", "git")
+        with open(self.argv_log, "r", encoding="utf-8") as handle:
+            argv = json.load(handle)
+        self.assertEqual(argv[argv.index("--backend") + 1], "git",
+                         "the quota-free backend must reach every leg")
+
+    def test_backend_defaults_to_auto(self):
+        self._run()
+        with open(self.argv_log, "r", encoding="utf-8") as handle:
+            argv = json.load(handle)
+        self.assertEqual(argv[argv.index("--backend") + 1], "auto")
+
     def test_no_ledger_disables_the_flag_entirely(self):
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):

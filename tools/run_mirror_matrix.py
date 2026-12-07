@@ -12,9 +12,14 @@ moved but the mirror did not, the differences are staleness rather than a
 broken mirror. A passing leg rewrites its own ledger entry only when the
 state it records changed; a failing leg leaves the last good anchor alone.
 
+A leg reads both repositories through the checker, so --backend git gives the
+whole pass for free: every side is an anonymous clone listed with `git ls-tree`
+and the REST API is never called. Use --backend api for private mirrors.
+
 Usage:
     export GITHUB_TOKEN=...        # read access to the private mirrors
     python tools/run_mirror_matrix.py
+    python tools/run_mirror_matrix.py --backend git   # no API quota spent
     python tools/run_mirror_matrix.py --only virtual-environments
     python tools/run_mirror_matrix.py --json
     python tools/run_mirror_matrix.py --no-ledger   # do not read or write it
@@ -115,9 +120,10 @@ def ledger_note(recorded: dict | None, upstream_prefix: str | None,
     return f"unchanged since {when}"
 
 
-def build_command(leg: dict, ledger: str | None) -> list[str]:
+def build_command(leg: dict, ledger: str | None, backend: str = "auto") -> list[str]:
     cmd = [sys.executable, CHECKER,
-           "--upstream", leg["upstream"], "--mirror", leg["mirror"]]
+           "--upstream", leg["upstream"], "--mirror", leg["mirror"],
+           "--backend", backend]
     if leg.get("relocations"):
         cmd += ["--relocations", leg["relocations"]]
     for glob in leg.get("allow_extra", []):
@@ -158,6 +164,9 @@ def main(argv: list[str] | None = None) -> int:
                              "(default: tools/mirror_ledger.json)")
     parser.add_argument("--no-ledger", action="store_true",
                         help="neither read nor update the ledger")
+    parser.add_argument("--backend", choices=("auto", "api", "git"), default="auto",
+                        help="how each leg reads the repositories; 'git' spends "
+                             "no API quota (default: auto)")
     args = parser.parse_args(argv)
 
     ledger_path = None if args.no_ledger else args.ledger
@@ -179,7 +188,7 @@ def main(argv: list[str] | None = None) -> int:
 
     results: list[dict] = []
     for leg in legs:
-        completed = subprocess.run(build_command(leg, ledger_path),
+        completed = subprocess.run(build_command(leg, ledger_path, args.backend),
                                    capture_output=True, text=True)
         result = {
             "name": leg["name"],
