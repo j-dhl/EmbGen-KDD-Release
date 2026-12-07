@@ -47,7 +47,7 @@ RESULT: MISMATCH (1 finding(s): content=1)
 
 def entry(upstream: str, mirror: str, when: str = "2026-12-07") -> dict:
     return {
-        "checked_at": when,
+        "state_changed_at": when,
         "upstream": {"commit": upstream},
         "mirror": {"commit": mirror},
         "result": "parity",
@@ -63,6 +63,29 @@ class LedgerNoteTest(unittest.TestCase):
 
     def test_nothing_moved(self):
         note = rr.ledger_note(entry("a" * 40, "c" * 40), "aaaaaaaa", "cccccccc")
+        self.assertEqual(note, "unchanged since 2026-12-07")
+
+    def test_last_seen_gives_the_date_only_anchor_a_time(self):
+        note = rr.ledger_note(entry("a" * 40, "c" * 40), "aaaaaaaa", "cccccccc",
+                              "2026-12-08T04:11:09Z")
+        self.assertEqual(
+            note,
+            "unchanged since 2026-12-07 (last verified 2026-12-08T04:11:09Z)")
+
+    def test_last_seen_matching_the_anchor_is_not_repeated(self):
+        note = rr.ledger_note(entry("a" * 40, "c" * 40, when="2026-12-07T00:00:00Z"),
+                              "aaaaaaaa", "cccccccc", "2026-12-07T00:00:00Z")
+        self.assertEqual(note, "unchanged since 2026-12-07T00:00:00Z")
+
+    def test_last_seen_appears_on_drift_notes_too(self):
+        note = rr.ledger_note(entry("a" * 40, "c" * 40), "eeeeeeee", "cccccccc",
+                              "2026-12-08T04:11:09Z")
+        self.assertIn("upstream advanced since 2026-12-07 (last verified ", note)
+
+    def test_legacy_checked_at_is_still_read_as_the_anchor(self):
+        legacy = {"checked_at": "2026-12-07", "upstream": {"commit": "a" * 40},
+                  "mirror": {"commit": "c" * 40}}
+        note = rr.ledger_note(legacy, "aaaaaaaa", "cccccccc")
         self.assertEqual(note, "unchanged since 2026-12-07")
 
     def test_upstream_moved_alone_is_staleness(self):
@@ -200,6 +223,26 @@ class RunnerEndToEndTest(unittest.TestCase):
         payload = json.loads(buf.getvalue())
         self.assertEqual(payload["legs"][0]["backend"], "git")
 
+    def test_seen_path_is_passed_to_the_checker(self):
+        self._run()
+        with open(self.argv_log, "r", encoding="utf-8") as handle:
+            argv = json.load(handle)
+        self.assertIn("--seen", argv)
+        self.assertEqual(argv[argv.index("--seen") + 1], rr.DEFAULT_SEEN)
+
+    def test_last_seen_appears_in_the_ledger_note(self):
+        seen_path = os.path.join(self.dir, "seen.json")
+        with open(seen_path, "w", encoding="utf-8") as handle:
+            json.dump({"legs": {"thing": {"last_seen": "2026-12-08T04:11:09Z"}}},
+                      handle)
+        with open(self.ledger, "w", encoding="utf-8") as handle:
+            json.dump({"legs": {"thing": entry("a" * 40, "c" * 40)}}, handle)
+
+        output = self._run("--seen", seen_path)
+
+        self.assertIn("unchanged since 2026-12-07 "
+                      "(last verified 2026-12-08T04:11:09Z)", output)
+
     def test_no_ledger_disables_the_flag_entirely(self):
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
@@ -207,7 +250,44 @@ class RunnerEndToEndTest(unittest.TestCase):
         with open(self.argv_log, "r", encoding="utf-8") as handle:
             argv = json.load(handle)
         self.assertNotIn("--ledger", argv)
+        self.assertNotIn("--seen", argv,
+                         "no state tracking means no state record either")
         self.assertNotIn("ledger:", buf.getvalue())
+
+
+class SeenWriteTest(unittest.TestCase):
+    """The last-seen record is written every pass, unlike the ledger."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = os.path.join(self.tmp.name, "seen.json")
+
+    def _seen(self, key: str = "thing") -> dict:
+        mp.write_seen(self.path, key, {"commit": "a" * 40}, {"commit": "c" * 40})
+        with open(self.path, "r", encoding="utf-8") as handle:
+            return json.load(handle)["legs"][key]
+
+    def test_records_a_full_timestamp_and_both_commits(self):
+        record = self._seen()
+        self.assertEqual(record["upstream"], "a" * 40)
+        self.assertEqual(record["mirror"], "c" * 40)
+        self.assertRegex(record["last_seen"],
+                         r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+
+    def test_a_second_pass_rewrites_it_and_keeps_other_legs(self):
+        first = self._seen("one")["last_seen"]
+        self._seen("two")
+        again = self._seen("one")["last_seen"]
+        with open(self.path, "r", encoding="utf-8") as handle:
+            legs = json.load(handle)["legs"]
+        self.assertEqual(sorted(legs), ["one", "two"])
+        self.assertGreaterEqual(again, first)
+
+    def test_corrupt_file_is_replaced_not_fatal(self):
+        with open(self.path, "w", encoding="utf-8") as handle:
+            handle.write("{")
+        self.assertEqual(self._seen()["mirror"], "c" * 40)
 
 
 class LedgerWriteTest(unittest.TestCase):
@@ -250,7 +330,10 @@ class LedgerWriteTest(unittest.TestCase):
         self.assertEqual(record["mirror"]["tree"], "d" * 40)
         self.assertNotIn("expected_tree", record,
                          "the mirror tree must not be dressed up as a second anchor")
-        self.assertTrue(record["checked_at"].endswith("Z"), record["checked_at"])
+        self.assertNotIn("checked_at", record,
+                         "the tracked time is the state change, not the last look")
+        self.assertTrue(record["state_changed_at"].endswith("Z"),
+                        record["state_changed_at"])
 
     def test_writing_one_leg_keeps_the_others(self):
         self._write("one")
@@ -277,11 +360,11 @@ class LedgerWriteTest(unittest.TestCase):
         self.assertEqual(os.stat(self.path).st_mtime, 946684800.0,
                          "an unchanged entry must not even be rewritten in place")
 
-    def test_checked_at_survives_an_unchanged_recheck(self):
+    def test_state_changed_at_survives_an_unchanged_recheck(self):
         self._write()
-        before = self._read()["legs"]["thing"]["checked_at"]
+        before = self._read()["legs"]["thing"]["state_changed_at"]
         self._write()
-        self.assertEqual(self._read()["legs"]["thing"]["checked_at"], before)
+        self.assertEqual(self._read()["legs"]["thing"]["state_changed_at"], before)
 
     def test_upstream_advance_rewrites(self):
         self._write()

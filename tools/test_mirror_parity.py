@@ -567,6 +567,7 @@ class GitCloneBackendTest(unittest.TestCase):
         with open(reloc_path, "w", encoding="utf-8") as handle:
             json.dump(relocations, handle)
         ledger = os.path.join(self.root, "ledger.json")
+        seen = os.path.join(self.root, "seen.json")
 
         def forbidden(*args, **kwargs):
             raise AssertionError("the git backend must not touch the REST API")
@@ -579,7 +580,7 @@ class GitCloneBackendTest(unittest.TestCase):
                             "--mirror", f"{mir.repo}@main",
                             "--relocations", reloc_path,
                             "--git-url-base", up.url_base,
-                            "--ledger", ledger])
+                            "--ledger", ledger, "--seen", seen])
 
         self.assertEqual(code, 0, out.getvalue())
         self.assertIn("backend   git", out.getvalue())
@@ -588,6 +589,16 @@ class GitCloneBackendTest(unittest.TestCase):
             record = json.load(handle)["legs"]["thing"]
         self.assertEqual(record["result"], "parity")
         self.assertEqual(record["upstream"]["commit"], up.rev("main"))
+        self.assertRegex(record["state_changed_at"],
+                         r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+
+        # The tracked ledger records the state change; the side file records
+        # that this run confirmed it, and gets a precise timestamp either way.
+        with open(seen, "r", encoding="utf-8") as handle:
+            seen_record = json.load(handle)["legs"]["thing"]
+        self.assertRegex(seen_record["last_seen"],
+                         r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+        self.assertEqual(seen_record["mirror"], mir.rev("main"))
 
     def test_explicit_git_backend_reports_a_clone_failure(self):
         ghost = Repo(self.root, "daynis-olman", "ghost")

@@ -1,8 +1,7 @@
 {
-  "_comment": "Last state at which each leg was verified at parity. Written by tools/mirror_parity.py --ledger (which tools/run_mirror_matrix.py always passes); only a passing leg updates its entry, and only when the state it records actually changes (re-checking an unchanged leg leaves this file untouched, timestamp included), so a later run can say whether upstream moved and the mirror is merely stale, or whether the mirror itself changed under a fixed upstream. 'checked_at' is ISO-8601; these initial entries record the date only, because the matrix run that produced them did not log a timestamp (entries written by the tool carry full UTC seconds). There is deliberately no expected-tree anchor: a relocated file's blobs are mirror-side artifacts (base64/gzip payloads and how they were split), so no mirror root tree can be derived from the upstream side, and storing the mirror's own tree under that name would anchor nothing. Parity rests instead on the checker proving root-tree equality and decoding every relocated file back to its upstream blob SHA.",
+  "_comment": "Last state at which each leg was verified at parity. Written by tools/mirror_parity.py --ledger (which tools/run_mirror_matrix.py always passes); only a passing leg updates its entry, and only when the state it records actually changes, so a later run can say whether upstream moved and the mirror is merely stale, or whether the mirror itself changed under a fixed upstream. 'state_changed_at' is when that state was first seen, and is ISO-8601: these initial entries record the date only because the matrix run that produced them did not log a time, while entries the tool writes carry full UTC seconds. It is deliberately not the last verification time, since that would rewrite this file on every pass; the last-seen time lives in tools/.mirror_ledger_seen.json, which is not tracked, and the runner prints both. There is deliberately no expected-tree anchor: a relocated file's blobs are mirror-side artifacts (base64/gzip payloads and how they were split), so no mirror root tree can be derived from the upstream side. Parity rests instead on the checker proving root-tree equality and decoding every relocated file back to its upstream blob SHA.",
   "legs": {
     "daynis_h264_media_stream": {
-      "checked_at": "2026-12-07",
       "mirror": {
         "commit": "e9a552d9fa8409dad4935f4c9dc0ce1f753f8237",
         "ref": "main",
@@ -11,6 +10,7 @@
       },
       "relocations": 7,
       "result": "parity",
+      "state_changed_at": "2026-12-07",
       "upstream": {
         "commit": "3dd0b694eb5c6c966abfb0a3575d5087506989e0",
         "ref": "main",
@@ -19,7 +19,6 @@
       }
     },
     "mobileapp-beta": {
-      "checked_at": "2026-12-07",
       "mirror": {
         "commit": "20ca14ac40b5881e66b373888d85a8d7112c82db",
         "ref": "main",
@@ -28,6 +27,7 @@
       },
       "relocations": 3,
       "result": "parity",
+      "state_changed_at": "2026-12-07",
       "upstream": {
         "commit": "bc77703d9f34bb42d09ab4abd1fe2e7a34153c83",
         "ref": "main",
@@ -36,7 +36,6 @@
       }
     },
     "security-checker": {
-      "checked_at": "2026-12-07",
       "mirror": {
         "commit": "ef0541d48bce1ada9497c19191f79e5a84a11e65",
         "ref": "main",
@@ -45,6 +44,7 @@
       },
       "relocations": 1,
       "result": "parity",
+      "state_changed_at": "2026-12-07",
       "upstream": {
         "commit": "5a32b184fdd38d071cc51cc05f14cf6a04974974",
         "ref": "master",
@@ -53,7 +53,6 @@
       }
     },
     "symfony-docker-compose": {
-      "checked_at": "2026-12-07",
       "mirror": {
         "commit": "6a3d0939a1c44543cd1c1d3f1b08600ce186ee2c",
         "ref": "main",
@@ -62,6 +61,7 @@
       },
       "relocations": 0,
       "result": "parity",
+      "state_changed_at": "2026-12-07",
       "upstream": {
         "commit": "8ac8e14005e4a9dd83580e5adbd5955a46a82316",
         "ref": "master",
@@ -70,7 +70,6 @@
       }
     },
     "virtual-environments": {
-      "checked_at": "2026-12-07",
       "mirror": {
         "commit": "d904cf09af5281a6627b711fa37b39b9fae32a7d",
         "ref": "main",
@@ -79,6 +78,7 @@
       },
       "relocations": 4,
       "result": "parity",
+      "state_changed_at": "2026-12-07",
       "upstream": {
         "commit": "394c19d40893ca8bf8903e7f845e5ab4a42222e5",
         "ref": "main",

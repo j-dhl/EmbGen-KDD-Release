@@ -19,6 +19,11 @@ and the REST API is never called. Use --backend api for private mirrors.
 Each leg also reports which backend read it, so an --backend auto fallback to
 the API (the only path that spends quota) is visible instead of silent.
 
+The tracked ledger says when each leg's state last changed. When it was last
+confirmed is a different fact and lives in an untracked side file (--seen),
+written on every passing leg, so repeated runs can print a precise "last
+verified" without rewriting the ledger on each pass.
+
 Usage:
     export GITHUB_TOKEN=...        # read access to the private mirrors
     python tools/run_mirror_matrix.py
@@ -44,6 +49,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 CHECKER = os.path.join(HERE, "mirror_parity.py")
 DEFAULT_MATRIX = os.path.join(HERE, "mirror_matrix.json")
 DEFAULT_LEDGER = os.path.join(HERE, "mirror_ledger.json")
+DEFAULT_SEEN = os.path.join(HERE, ".mirror_ledger_seen.json")
 STATUS = {0: "PARITY", 1: "MISMATCH", 2: "ERROR"}
 COMMIT_RE = re.compile(r"^(upstream|mirror)\s+\S+\s+commit=([0-9a-f]{8})\b",
                        re.MULTILINE)
@@ -82,8 +88,8 @@ def load_matrix(path: str) -> list[dict]:
     return legs
 
 
-def load_ledger(path: str) -> dict:
-    """Return the recorded legs, or {} when there is no readable ledger."""
+def load_legs(path: str) -> dict:
+    """Return the legs of a ledger or seen file, or {} when unreadable."""
     try:
         with open(path, "r", encoding="utf-8") as handle:
             data = json.load(handle)
@@ -107,14 +113,29 @@ def backend_of(text: str) -> str | None:
     return match.group(1) if match else None
 
 
+def as_of(recorded: dict, last_seen: str | None) -> str:
+    """The moment the recorded state appeared, plus when it was last confirmed.
+
+    Ledgers written before the timestamp was split carry 'checked_at', which
+    named the last verification rather than the last change; it is read as the
+    anchor so an old file still says something true.
+    """
+    anchor = str(recorded.get("state_changed_at")
+                 or recorded.get("checked_at") or "unknown")
+    if last_seen and last_seen != anchor:
+        return f"{anchor} (last verified {last_seen})"
+    return anchor
+
+
 def ledger_note(recorded: dict | None, upstream_prefix: str | None,
-                mirror_prefix: str | None) -> str | None:
+                mirror_prefix: str | None,
+                last_seen: str | None = None) -> str | None:
     """Explain what moved since the leg was last verified at parity."""
     if not recorded or not upstream_prefix or not mirror_prefix:
         return None
     up_was = (recorded.get("upstream") or {}).get("commit", "")[:8]
     mirror_was = (recorded.get("mirror") or {}).get("commit", "")[:8]
-    when = recorded.get("checked_at", "unknown")
+    when = as_of(recorded, last_seen)
     up_moved = bool(up_was) and upstream_prefix != up_was
     mirror_moved = bool(mirror_was) and mirror_prefix != mirror_was
     if up_moved and mirror_moved:
@@ -130,7 +151,8 @@ def ledger_note(recorded: dict | None, upstream_prefix: str | None,
     return f"unchanged since {when}"
 
 
-def build_command(leg: dict, ledger: str | None, backend: str = "auto") -> list[str]:
+def build_command(leg: dict, ledger: str | None, backend: str = "auto",
+                  seen: str | None = None) -> list[str]:
     cmd = [sys.executable, CHECKER,
            "--upstream", leg["upstream"], "--mirror", leg["mirror"],
            "--backend", backend]
@@ -138,8 +160,12 @@ def build_command(leg: dict, ledger: str | None, backend: str = "auto") -> list[
         cmd += ["--relocations", leg["relocations"]]
     for glob in leg.get("allow_extra", []):
         cmd += ["--allow-extra", glob]
+    if ledger or seen:
+        cmd += ["--ledger-key", leg["name"]]
     if ledger:
-        cmd += ["--ledger", ledger, "--ledger-key", leg["name"]]
+        cmd += ["--ledger", ledger]
+    if seen:
+        cmd += ["--seen", seen]
     return cmd
 
 
@@ -172,14 +198,20 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--ledger", default=DEFAULT_LEDGER,
                         help="ledger of last verified state "
                              "(default: tools/mirror_ledger.json)")
+    parser.add_argument("--seen", default=DEFAULT_SEEN,
+                        help="where each leg records when it was last verified "
+                             "at parity, outside the tracked ledger "
+                             "(default: tools/.mirror_ledger_seen.json)")
     parser.add_argument("--no-ledger", action="store_true",
-                        help="neither read nor update the ledger")
+                        help="neither read nor update the ledger or the "
+                             "last-seen record")
     parser.add_argument("--backend", choices=("auto", "api", "git"), default="auto",
                         help="how each leg reads the repositories; 'git' spends "
                              "no API quota (default: auto)")
     args = parser.parse_args(argv)
 
     ledger_path = None if args.no_ledger else args.ledger
+    seen_path = None if args.no_ledger else args.seen
 
     try:
         legs = load_matrix(args.matrix)
@@ -194,11 +226,13 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         legs = [leg for leg in legs if leg["name"] in set(args.only)]
 
-    recorded = load_ledger(ledger_path) if ledger_path else {}
+    recorded = load_legs(ledger_path) if ledger_path else {}
+    seen = load_legs(seen_path) if seen_path else {}
 
     results: list[dict] = []
     for leg in legs:
-        completed = subprocess.run(build_command(leg, ledger_path, args.backend),
+        completed = subprocess.run(build_command(leg, ledger_path, args.backend,
+                                                 seen_path),
                                    capture_output=True, text=True)
         result = {
             "name": leg["name"],
@@ -210,7 +244,8 @@ def main(argv: list[str] | None = None) -> int:
         }
         prefixes = commit_prefixes(completed.stdout)
         note = ledger_note(recorded.get(leg["name"]), prefixes.get("upstream"),
-                           prefixes.get("mirror"))
+                           prefixes.get("mirror"),
+                           (seen.get(leg["name"]) or {}).get("last_seen"))
         if note:
             result["ledger_note"] = note
         results.append(result)

@@ -81,6 +81,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from datetime import datetime, timezone
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -574,9 +575,9 @@ def describe(finding: dict) -> str:
     return f"{label} {finding['path']}"
 
 
-# Fields that make up a recorded verification. 'checked_at' is deliberately
-# absent: it says when the state was seen, not what was seen, so re-checking
-# an unchanged leg must not rewrite the file just to move the timestamp.
+# Fields that make up a recorded verification. Timestamps are deliberately
+# absent: 'state_changed_at' says when this state first appeared, not what it
+# is, so re-checking an unchanged leg must not rewrite the tracked file.
 LEDGER_STATE_SIDES = ("repo", "ref", "commit", "tree")
 
 
@@ -592,6 +593,31 @@ def ledger_state(entry: dict | None) -> tuple:
     return (entry.get("result"), entry.get("relocations"), *sides)
 
 
+def _now_iso() -> str:
+    """Current UTC time, second precision, in the 'Z' form the ledger uses."""
+    return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def _load_legs(path: str) -> dict:
+    """Return {'legs': {...}} from path, or a fresh one when unusable."""
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            loaded = json.load(handle)
+    except (OSError, json.JSONDecodeError):
+        return {"legs": {}}
+    if not isinstance(loaded, dict) or not isinstance(loaded.get("legs"), dict):
+        return {"legs": {}}
+    return loaded
+
+
+def _save_json(path: str, data: dict) -> None:
+    tmp = f"{path}.tmp"
+    with open(tmp, "w", encoding="utf-8") as handle:
+        json.dump(data, handle, indent=2, sort_keys=True)
+        handle.write("\n")
+    os.replace(tmp, path)
+
+
 def write_ledger(path: str, key: str, up_repo: str, up_info: dict,
                  mir_repo: str, mir_info: dict, relocation_count: int) -> bool:
     """Record the state a passing leg was verified at.
@@ -602,15 +628,13 @@ def write_ledger(path: str, key: str, up_repo: str, up_info: dict,
     fixed upstream).
 
     Returns whether the file was written. An entry whose state (commits, refs,
-    trees, relocation count) is already what was just verified
-    is left byte-for-byte alone, so a routine run does not churn the tracked
-    ledger or refresh 'checked_at' without cause.
+    trees, relocation count) is already what was just verified is left
+    byte-for-byte alone, so a routine run does not churn the tracked ledger or
+    move 'state_changed_at' without cause. When the state did change, the new
+    timestamp is the moment that change was first seen.
     """
-    from datetime import datetime, timezone
-
     entry = {
-        "checked_at": datetime.now(timezone.utc).isoformat(timespec="seconds")
-                              .replace("+00:00", "Z"),
+        "state_changed_at": _now_iso(),
         "result": "parity",
         "relocations": relocation_count,
         "upstream": {"repo": up_repo, "ref": up_info["ref"],
@@ -623,28 +647,31 @@ def write_ledger(path: str, key: str, up_repo: str, up_info: dict,
         # the mirror's own tree under that name would anchor nothing.
     }
 
-    data: dict = {"legs": {}}
-    try:
-        with open(path, "r", encoding="utf-8") as handle:
-            loaded = json.load(handle)
-        if isinstance(loaded, dict) and isinstance(loaded.get("legs"), dict):
-            data = loaded
-    except OSError:
-        pass
-    except json.JSONDecodeError:
-        pass  # a corrupt ledger is replaced rather than blocking the record
-
-    legs = data.setdefault("legs", {})
-    if ledger_state(legs.get(key)) == ledger_state(entry):
+    data = _load_legs(path)
+    if ledger_state(data["legs"].get(key)) == ledger_state(entry):
         return False
 
-    legs[key] = entry
-    tmp = f"{path}.tmp"
-    with open(tmp, "w", encoding="utf-8") as handle:
-        json.dump(data, handle, indent=2, sort_keys=True)
-        handle.write("\n")
-    os.replace(tmp, path)
+    data["legs"][key] = entry
+    _save_json(path, data)
     return True
+
+
+def write_seen(path: str, key: str, up_info: dict, mir_info: dict) -> None:
+    """Record that a leg was verified at parity just now.
+
+    The other half of the timestamp. The tracked ledger says when the recorded
+    state first appeared and must stay still while it holds; this file says
+    when it was last confirmed, so frequent runs can report a precise last
+    verification without rewriting the ledger on every pass.
+
+    Unlike the ledger this is written on every passing leg, and it is not
+    tracked: it describes the runs, not the repositories.
+    """
+    data = _load_legs(path)
+    data["legs"][key] = {"last_seen": _now_iso(),
+                         "upstream": up_info["commit"],
+                         "mirror": mir_info["commit"]}
+    _save_json(path, data)
 
 
 def make_source(backend: str, args: argparse.Namespace, token: str):
@@ -698,6 +725,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--ledger-key",
                         help="key to store under in the ledger "
                              "(default: the mirror repository name)")
+    parser.add_argument("--seen",
+                        help="record when this leg was last verified at parity "
+                             "in this file, which stays outside the tracked "
+                             "ledger and is written on every passing leg")
     args = parser.parse_args(argv)
 
     source = None
@@ -736,14 +767,21 @@ def main(argv: list[str] | None = None) -> int:
     for finding in findings:
         summary[finding["kind"]] = summary.get(finding["kind"], 0) + 1
 
-    if args.ledger and not findings:
+    if not findings and (args.ledger or args.seen):
         key = args.ledger_key or mir_repo.split("/")[-1]
-        try:
-            write_ledger(args.ledger, key, up_repo, up_info, mir_repo, mir_info,
-                         len(relocations["relocations"]))
-        except OSError as exc:
-            print(f"warning: cannot update ledger {args.ledger}: {exc}",
-                  file=sys.stderr)
+        if args.ledger:
+            try:
+                write_ledger(args.ledger, key, up_repo, up_info, mir_repo, mir_info,
+                             len(relocations["relocations"]))
+            except OSError as exc:
+                print(f"warning: cannot update ledger {args.ledger}: {exc}",
+                      file=sys.stderr)
+        if args.seen:
+            try:
+                write_seen(args.seen, key, up_info, mir_info)
+            except OSError as exc:
+                print(f"warning: cannot update {args.seen}: {exc}",
+                      file=sys.stderr)
 
     if args.as_json:
         print(json.dumps({

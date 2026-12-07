@@ -2,3 +2,6 @@
 # Python bytecode
 __pycache__/
 *.pyc
+
+# Last-seen record of parity runs: regenerated, and a fact about runs, not repos
+.mirror_ledger_seen.json
