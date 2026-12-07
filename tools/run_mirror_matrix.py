@@ -22,7 +22,9 @@ the API (the only path that spends quota) is visible instead of silent.
 The tracked ledger says when each leg's state last changed. When it was last
 confirmed is a different fact and lives in an untracked side file (--seen),
 written on every passing leg, so repeated runs can print a precise "last
-verified" without rewriting the ledger on each pass.
+verified" without rewriting the ledger on each pass. It is read back after each
+leg runs, so a leg that just passed reports this run's time while a leg that
+failed still reports its last successful verification.
 
 Usage:
     export GITHUB_TOKEN=...        # read access to the private mirrors
@@ -227,7 +229,6 @@ def main(argv: list[str] | None = None) -> int:
         legs = [leg for leg in legs if leg["name"] in set(args.only)]
 
     recorded = load_legs(ledger_path) if ledger_path else {}
-    seen = load_legs(seen_path) if seen_path else {}
 
     results: list[dict] = []
     for leg in legs:
@@ -243,6 +244,10 @@ def main(argv: list[str] | None = None) -> int:
             "stderr": completed.stderr.strip(),
         }
         prefixes = commit_prefixes(completed.stdout)
+        # Read after the leg, not before: a leg that passed has just written
+        # this run's time, and one that failed wrote nothing, so the value is
+        # its last successful verification in either case.
+        seen = load_legs(seen_path) if seen_path else {}
         note = ledger_note(recorded.get(leg["name"]), prefixes.get("upstream"),
                            prefixes.get("mirror"),
                            (seen.get(leg["name"]) or {}).get("last_seen"))

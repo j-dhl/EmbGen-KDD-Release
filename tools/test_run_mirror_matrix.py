@@ -15,7 +15,6 @@ import os
 import stat
 import sys
 import tempfile
-import textwrap
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -144,14 +143,24 @@ class RunnerEndToEndTest(unittest.TestCase):
         rr.CHECKER = self.stub
         self.addCleanup(setattr, rr, "CHECKER", self.original_checker)
 
-    def _write_stub(self, report: str) -> None:
+    def _write_stub(self, report: str, last_seen: str | None = None,
+                    exit_code: int = 0) -> None:
+        body = ["import json, sys",
+                f"open({self.argv_log!r}, 'w').write(json.dumps(sys.argv))"]
+        if last_seen is not None:
+            body += [
+                "seen = sys.argv[sys.argv.index('--seen') + 1]",
+                "key = sys.argv[sys.argv.index('--ledger-key') + 1]",
+                "try:",
+                "    data = json.load(open(seen))",
+                "except Exception:",
+                "    data = {'legs': {}}",
+                f"data.setdefault('legs', {{}})[key] = {{'last_seen': {last_seen!r}}}",
+                "json.dump(data, open(seen, 'w'))",
+            ]
+        body += [f"sys.stdout.write({report!r})", f"sys.exit({exit_code})"]
         with open(self.stub, "w", encoding="utf-8") as handle:
-            handle.write(textwrap.dedent(f"""\
-                import json, sys
-                with open({self.argv_log!r}, "w") as out:
-                    json.dump(sys.argv, out)
-                sys.stdout.write({report!r})
-                """))
+            handle.write("\n".join(body) + "\n")
         os.chmod(self.stub, os.stat(self.stub).st_mode | stat.S_IEXEC)
 
     def _run(self, *extra: str) -> str:
@@ -242,6 +251,52 @@ class RunnerEndToEndTest(unittest.TestCase):
 
         self.assertIn("unchanged since 2026-12-07 "
                       "(last verified 2026-12-08T04:11:09Z)", output)
+
+    def test_passing_leg_reports_the_time_it_just_wrote(self):
+        # The stub stands in for the checker: it writes the seen file and then
+        # reports parity, so the note must show the new time, not the old one.
+        self._write_stub(REPORT_MATCH, last_seen="2026-12-08T06:30:00Z")
+        seen_path = os.path.join(self.dir, "seen.json")
+        with open(seen_path, "w", encoding="utf-8") as handle:
+            json.dump({"legs": {"thing": {"last_seen": "2026-12-07T00:00:01Z"}}},
+                      handle)
+        with open(self.ledger, "w", encoding="utf-8") as handle:
+            json.dump({"legs": {"thing": entry("a" * 40, "c" * 40)}}, handle)
+
+        output = self._run("--seen", seen_path)
+
+        self.assertIn("(last verified 2026-12-08T06:30:00Z)", output)
+        self.assertNotIn("2026-12-07T00:00:01Z", output,
+                         "this run's verification must not report the previous one")
+
+    def test_first_run_after_a_fresh_clone_still_shows_a_time(self):
+        self._write_stub(REPORT_MATCH, last_seen="2026-12-08T06:30:00Z")
+        seen_path = os.path.join(self.dir, "never-written.json")
+        with open(self.ledger, "w", encoding="utf-8") as handle:
+            json.dump({"legs": {"thing": entry("a" * 40, "c" * 40)}}, handle)
+
+        output = self._run("--seen", seen_path)
+
+        self.assertIn("(last verified 2026-12-08T06:30:00Z)", output,
+                      "a leg that just passed has a time even with no prior record")
+
+    def test_failing_leg_still_reports_the_last_successful_verification(self):
+        self._write_stub(REPORT_MOVED, exit_code=1)   # writes no seen record
+        seen_path = os.path.join(self.dir, "seen.json")
+        with open(seen_path, "w", encoding="utf-8") as handle:
+            json.dump({"legs": {"thing": {"last_seen": "2026-12-07T00:00:01Z"}}},
+                      handle)
+        with open(self.ledger, "w", encoding="utf-8") as handle:
+            json.dump({"legs": {"thing": entry("a" * 40, "c" * 40)}}, handle)
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            code = rr.main(["--matrix", self.matrix, "--ledger", self.ledger,
+                            "--seen", seen_path])
+
+        self.assertEqual(code, 1)
+        self.assertIn("(last verified 2026-12-07T00:00:01Z)", buf.getvalue(),
+                      "a failure did not verify anything, so the last success stands")
 
     def test_no_ledger_disables_the_flag_entirely(self):
         buf = io.StringIO()
